@@ -1,5 +1,5 @@
 import { CredentialsEntity, CredentialsRepository, In, User, WorkflowRepository } from '@n8n/db';
-import { ICredentialResolver } from '@n8n/decorators';
+import { CredentialResolverHandle, ICredentialResolver } from '@n8n/decorators';
 import { Service } from '@n8n/di';
 import { Cipher } from 'n8n-core';
 import { ICredentialContext, INode, isNodeWithWorkflowSelector, jsonParse } from 'n8n-workflow';
@@ -11,6 +11,7 @@ import { WorkflowFinderService } from '@/workflows/workflow-finder.service';
 import { DynamicCredentialResolverRegistry } from './credential-resolver-registry.service';
 import { carriesN8nIdentity } from '../credential-resolvers/identifiers/n8n-identifier';
 import { DynamicCredentialResolverRepository } from '../database/repositories/credential-resolver.repository';
+import { CredentialResolverFallbackAvailableError } from '../errors/credential-resolver-fallback-available.error';
 
 // Upper bound on distinct workflows traversed per status check. Bounds the number of sequential
 // DB loads on the unauthenticated execution-status endpoint regardless of tree shape (deep chains
@@ -326,7 +327,7 @@ export class CredentialResolverWorkflowService {
 		}
 
 		try {
-			await resolverInstance.getSecret(credential.id, options.credentialContext, {
+			await this.readSecretOrFallback(resolverInstance, credential.id, options.credentialContext, {
 				configuration: resolverConfig,
 				resolverName: resolverInstance.metadata.name,
 				resolverId: credentialResolverId,
@@ -346,6 +347,21 @@ export class CredentialResolverWorkflowService {
 				status: 'missing',
 				credentialType: credential.type,
 			};
+		}
+	}
+
+	/** Reads the caller's secret. A run uses the fallback credential when the caller has no entry. */
+	private async readSecretOrFallback(
+		resolver: ICredentialResolver,
+		credentialId: string,
+		credentialContext: ICredentialContext,
+		handle: CredentialResolverHandle,
+	): Promise<void> {
+		try {
+			await resolver.getSecret(credentialId, credentialContext, handle);
+		} catch (error) {
+			if (!(error instanceof CredentialResolverFallbackAvailableError)) throw error;
+			await error.loadFallback();
 		}
 	}
 }

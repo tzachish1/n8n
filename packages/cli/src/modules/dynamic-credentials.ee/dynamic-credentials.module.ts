@@ -23,6 +23,7 @@ export class DynamicCredentialsModule implements ModuleInterface {
 		await import('./credential-resolvers/n8n-credential-resolver.js');
 		if (isExternalResolversEnabled()) {
 			await import('./credential-resolvers.controller.js');
+			await import('./credential-seed.controller.js');
 			await import('./context-establishment-hooks/index.js');
 			await import('./credential-resolvers/oauth-credential-resolver.js');
 			await import('./credential-resolvers/slack-credential-resolver.js');
