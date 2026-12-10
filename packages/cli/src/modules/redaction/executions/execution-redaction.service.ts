@@ -135,13 +135,14 @@ export class ExecutionRedactionService implements ExecutionRedaction {
 		// Reveal path: validate all permissions atomically before any processing.
 		if (options.redactExecutionData === false) {
 			// Dynamic credential executions are only revealable to the user the
-			// execution ran as, and executions referencing a credential the viewer
-			// cannot use are never revealable to them — the `execution:reveal`
-			// scope deliberately does not bypass either check.
+			// execution ran as or who triggered the manual run, and executions
+			// referencing a credential the viewer cannot use are never revealable
+			// to them — the `execution:reveal` scope deliberately does not bypass
+			// either check.
 			for (const execution of processable) {
 				if (
 					this.hasDynamicCredentials(execution) &&
-					!this.isOwnDynamicCredentialsExecution(execution, options.user.id)
+					!this.canRevealDynamicCredentialsExecution(execution, options.user.id)
 				) {
 					this.eventService.emit('execution-data-reveal-failure', {
 						user: options.user,
@@ -173,9 +174,9 @@ export class ExecutionRedactionService implements ExecutionRedaction {
 			for (const execution of needsCheck) {
 				if (
 					this.hasDynamicCredentials(execution) &&
-					this.isOwnDynamicCredentialsExecution(execution, options.user.id)
+					this.canRevealDynamicCredentialsExecution(execution, options.user.id)
 				) {
-					// Owner of a dyncred execution skips the scope check.
+					// The executing user or manual trigger of a dyncred execution skips the scope check.
 					continue;
 				}
 				if (!revealableIds.has(execution.workflowId)) {
@@ -208,17 +209,17 @@ export class ExecutionRedactionService implements ExecutionRedaction {
 			// dynamic-credential checks below can rely on a populated payload.
 			if (execution.data === undefined || execution.data === null) continue;
 			const hasDynCreds = this.hasDynamicCredentials(execution);
-			const isOwnDynCreds =
-				hasDynCreds && this.isOwnDynamicCredentialsExecution(execution, options.user.id);
+			const canRevealDynCreds =
+				hasDynCreds && this.canRevealDynamicCredentialsExecution(execution, options.user.id);
 			const policyAllowsReveal = this.policyAllowsReveal(execution);
 			const inaccessibleCredentialIds = credentialInaccessibleExecutions.get(execution) ?? [];
 			const enforceCredentialUsabilityRedaction = inaccessibleCredentialIds.length > 0;
 			const userCanReveal = enforceCredentialUsabilityRedaction
 				? false
 				: hasDynCreds
-					? isOwnDynCreds
+					? canRevealDynCreds
 					: policyAllowsReveal || revealableIds.has(execution.workflowId);
-			const enforceDynCredRedaction = hasDynCreds && !isOwnDynCreds;
+			const enforceDynCredRedaction = hasDynCreds && !canRevealDynCreds;
 			const context: RedactionContext = {
 				user: options.user,
 				redactExecutionData: options.redactExecutionData,
@@ -470,6 +471,40 @@ export class ExecutionRedactionService implements ExecutionRedaction {
 		userId: string,
 	): boolean {
 		return execution.data.executionData?.runtimeData?.executedByUserId === userId;
+	}
+
+	/**
+	 * Whether the requester may see unredacted data of a dynamic-credential execution:
+	 * either the credentials resolved to them, or they triggered the manual run. Callers
+	 * still apply the credential-usability check, which this does not bypass.
+	 */
+	private canRevealDynamicCredentialsExecution(
+		execution: RedactableExecution,
+		userId: string,
+	): boolean {
+		return (
+			this.isOwnDynamicCredentialsExecution(execution, userId) ||
+			this.isSelfManualReveal(execution, userId)
+		);
+	}
+
+	/**
+	 * Returns true when the requester started this manual run from the editor and the
+	 * credentials resolved from that same editor session. Only manual runs record
+	 * `manualData.userId`, so production executions never match.
+	 *
+	 * A run whose identity came from somewhere else, such as the inbound request of a
+	 * test webhook, resolved credentials for that caller. Starting the run does not
+	 * make that caller's data the requester's own, so the run stays redacted. A run
+	 * with a resolved `executedByUserId` is decided by that user alone.
+	 */
+	private isSelfManualReveal(execution: RedactableExecution, userId: string): boolean {
+		if (!MANUAL_MODES.has(execution.mode)) return false;
+		const runtimeData = execution.data.executionData?.runtimeData;
+		if (runtimeData?.executedByUserId !== undefined) return false;
+		if (runtimeData?.identityIsTriggeringUser !== true) return false;
+		const triggeredBy = execution.data.manualData?.userId;
+		return Boolean(triggeredBy) && triggeredBy === userId;
 	}
 
 	/**

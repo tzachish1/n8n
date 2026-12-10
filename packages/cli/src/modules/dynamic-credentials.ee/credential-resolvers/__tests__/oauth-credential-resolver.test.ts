@@ -1,9 +1,19 @@
 import type { Logger } from '@n8n/backend-common';
+import type { EventService } from '@n8n/backend-services';
+import type {
+	CredentialsEntity,
+	CredentialsRepository,
+	Project,
+	SharedCredentialsRepository,
+} from '@n8n/db';
+import { CredentialResolverDataNotFoundError } from '@n8n/decorators';
 import type { Cipher } from 'n8n-core';
 import type { Mocked } from 'vitest';
 
+import { CredentialResolverFallbackAvailableError } from '../../errors/credential-resolver-fallback-available.error';
 import { testCredentialResolverContract, testHelpers } from './resolver-contract-tests';
 import type { OAuth2TokenIntrospectionIdentifier } from '../identifiers/oauth2-introspection-identifier';
+import type { OAuth2JwtClaimIdentifier } from '../identifiers/oauth2-jwt-claim-identifier';
 import type { OAuth2UserInfoIdentifier } from '../identifiers/oauth2-userinfo-identifier';
 import { OAuthCredentialResolver } from '../oauth-credential-resolver';
 import type { DynamicCredentialEntryStorage } from '../storage/dynamic-credential-entry-storage';
@@ -12,8 +22,12 @@ describe('OAuthCredentialResolver', () => {
 	let mockLogger: Mocked<Logger>;
 	let mockIdentifier: Mocked<OAuth2TokenIntrospectionIdentifier>;
 	let mockIdentifierUserInfo: Mocked<OAuth2UserInfoIdentifier>;
+	let mockIdentifierJwtClaim: Mocked<OAuth2JwtClaimIdentifier>;
 	let mockStorage: Mocked<DynamicCredentialEntryStorage>;
 	let mockCipher: Mocked<Cipher>;
+	let mockCredentialsRepository: Mocked<CredentialsRepository>;
+	let mockEventService: Mocked<EventService>;
+	let mockSharedCredentialsRepository: Mocked<SharedCredentialsRepository>;
 
 	const validOptions = {
 		metadataUri: 'https://auth.example.com/.well-known/openid-configuration',
@@ -41,6 +55,11 @@ describe('OAuthCredentialResolver', () => {
 			validateOptions: vi.fn(),
 		} as unknown as Mocked<OAuth2UserInfoIdentifier>;
 
+		mockIdentifierJwtClaim = {
+			resolve: vi.fn(),
+			validateOptions: vi.fn(),
+		} as unknown as Mocked<OAuth2JwtClaimIdentifier>;
+
 		mockStorage = {
 			getCredentialData: vi.fn(),
 			setCredentialData: vi.fn(),
@@ -53,6 +72,19 @@ describe('OAuthCredentialResolver', () => {
 			encryptV2: vi.fn(),
 			decryptV2: vi.fn(),
 		} as unknown as Mocked<Cipher>;
+
+		mockCredentialsRepository = {
+			findOneBy: vi.fn(),
+		} as unknown as Mocked<CredentialsRepository>;
+
+		mockEventService = {
+			emit: vi.fn(),
+		} as unknown as Mocked<EventService>;
+
+		mockSharedCredentialsRepository = {
+			findCredentialOwningProject: vi.fn(),
+			getFilteredAccessibleCredentials: vi.fn(),
+		} as unknown as Mocked<SharedCredentialsRepository>;
 	});
 
 	// Run the standard contract tests
@@ -96,8 +128,12 @@ describe('OAuthCredentialResolver', () => {
 				mockLogger,
 				mockIdentifier,
 				mockIdentifierUserInfo,
+				mockIdentifierJwtClaim,
 				mockStorage,
 				mockCipher,
+				mockCredentialsRepository,
+				mockEventService,
+				mockSharedCredentialsRepository,
 			);
 		},
 		validationTests: {
@@ -146,8 +182,12 @@ describe('OAuthCredentialResolver', () => {
 				mockLogger,
 				mockIdentifier,
 				mockIdentifierUserInfo,
+				mockIdentifierJwtClaim,
 				mockStorage,
 				mockCipher,
+				mockCredentialsRepository,
+				mockEventService,
+				mockSharedCredentialsRepository,
 			);
 		});
 
@@ -326,6 +366,292 @@ describe('OAuthCredentialResolver', () => {
 					}),
 				).resolves.toBeUndefined();
 			});
+
+			it('should treat a blank fallbackCredentialId from the resolver form as strict mode', async () => {
+				mockStorage.getCredentialData.mockResolvedValue(null);
+
+				await expect(
+					resolver.getSecret(
+						'cred-1',
+						testHelpers.createContext('access-token-xyz'),
+						testHelpers.createHandle({ ...validOptions, fallbackCredentialId: '  ' }),
+					),
+				).rejects.toThrow(CredentialResolverDataNotFoundError);
+				expect(mockCredentialsRepository.findOneBy).not.toHaveBeenCalled();
+			});
+		});
+
+		describe('fallback credential', () => {
+			const fallbackCredentialId = 'fallback-cred-id';
+			const optionsWithFallback = { ...validOptions, fallbackCredentialId };
+			const requestedRow = {
+				id: 'cred-1',
+				type: 'oAuth2Api',
+				data: 'encrypted-requested',
+			} as CredentialsEntity;
+			const fallbackRow = {
+				id: fallbackCredentialId,
+				type: 'oAuth2Api',
+				data: 'encrypted-fallback',
+				isGlobal: false,
+			} as CredentialsEntity;
+
+			const arrangeRows = (fallback: CredentialsEntity | null = fallbackRow) => {
+				mockCredentialsRepository.findOneBy.mockImplementation((async (where: { id: string }) => {
+					if (where.id === requestedRow.id) return requestedRow;
+					if (where.id === fallbackCredentialId) return fallback;
+					return null;
+				}) as unknown as CredentialsRepository['findOneBy']);
+			};
+
+			const getMiss = async (options: Record<string, unknown> = optionsWithFallback) => {
+				const error: unknown = await resolver
+					.getSecret(
+						'cred-1',
+						testHelpers.createContext('user-jwt'),
+						testHelpers.createHandle(options),
+					)
+					.catch((e: unknown) => e);
+				expect(error).toBeInstanceOf(CredentialResolverFallbackAvailableError);
+				return error as CredentialResolverFallbackAvailableError;
+			};
+
+			beforeEach(() => {
+				mockSharedCredentialsRepository.findCredentialOwningProject.mockResolvedValue({
+					id: 'project-1',
+				} as Project);
+				mockSharedCredentialsRepository.getFilteredAccessibleCredentials.mockResolvedValue([
+					fallbackCredentialId,
+				]);
+			});
+
+			it('should return per-user data without touching the fallback on a hit', async () => {
+				mockStorage.getCredentialData.mockResolvedValue('encrypted-user-data');
+				mockCipher.decryptV2.mockResolvedValue('{"accessToken":"user-token"}');
+
+				const result = await resolver.getSecret(
+					'cred-1',
+					testHelpers.createContext('user-jwt'),
+					testHelpers.createHandle(optionsWithFallback),
+				);
+
+				expect(result).toEqual({ accessToken: 'user-token' });
+				expect(mockCredentialsRepository.findOneBy).not.toHaveBeenCalled();
+				expect(mockEventService.emit).not.toHaveBeenCalled();
+			});
+
+			it('should throw on a per-user miss when no fallback is configured', async () => {
+				mockStorage.getCredentialData.mockResolvedValue(null);
+
+				const error: unknown = await resolver
+					.getSecret(
+						'cred-1',
+						testHelpers.createContext('user-jwt'),
+						testHelpers.createHandle(validOptions),
+					)
+					.catch((e: unknown) => e);
+
+				expect(error).toBeInstanceOf(CredentialResolverDataNotFoundError);
+				expect(error).not.toBeInstanceOf(CredentialResolverFallbackAvailableError);
+				expect(mockCredentialsRepository.findOneBy).not.toHaveBeenCalled();
+				expect(mockEventService.emit).not.toHaveBeenCalled();
+			});
+
+			it('should report a per-user miss with the fallback and load it only on request', async () => {
+				mockStorage.getCredentialData.mockResolvedValue(null);
+				arrangeRows();
+				mockCipher.decryptV2.mockResolvedValue('{"accessToken":"shared-token"}');
+
+				const miss = await getMiss();
+
+				expect(mockCredentialsRepository.findOneBy).not.toHaveBeenCalled();
+				expect(mockEventService.emit).not.toHaveBeenCalled();
+
+				await expect(miss.loadFallback()).resolves.toEqual({ accessToken: 'shared-token' });
+				expect(mockCredentialsRepository.findOneBy).toHaveBeenCalledWith({
+					id: fallbackCredentialId,
+				});
+				expect(mockCipher.decryptV2).toHaveBeenCalledWith('encrypted-fallback');
+				expect(mockEventService.emit).toHaveBeenCalledWith('dynamic-credential-fallback-used', {
+					credentialId: 'cred-1',
+					resolverId: 'test-resolver-id',
+					fallbackCredentialId,
+					subject: 'oauth-subject-123',
+				});
+			});
+
+			it('should serve the fallback credential when the identity cannot be resolved', async () => {
+				mockIdentifier.resolve.mockRejectedValue(new Error('No identity in context'));
+				arrangeRows();
+				mockCipher.decryptV2.mockResolvedValue('{"accessToken":"shared-token"}');
+
+				const result = await resolver.getSecret(
+					'cred-1',
+					testHelpers.createContext(''),
+					testHelpers.createHandle(optionsWithFallback),
+				);
+
+				expect(result).toEqual({ accessToken: 'shared-token' });
+				expect(mockStorage.getCredentialData).not.toHaveBeenCalled();
+				expect(mockEventService.emit).toHaveBeenCalledWith('dynamic-credential-fallback-used', {
+					credentialId: 'cred-1',
+					resolverId: 'test-resolver-id',
+					fallbackCredentialId,
+					subject: undefined,
+				});
+			});
+
+			it('should rethrow the identifier error when the fallback credential is missing', async () => {
+				const identifierError = new Error('No identity in context');
+				mockIdentifier.resolve.mockRejectedValue(identifierError);
+				arrangeRows(null);
+
+				const error: unknown = await resolver
+					.getSecret(
+						'cred-1',
+						testHelpers.createContext(''),
+						testHelpers.createHandle(optionsWithFallback),
+					)
+					.catch((e: unknown) => e);
+
+				expect(error).toBe(identifierError);
+				expect(error).not.toBeInstanceOf(CredentialResolverDataNotFoundError);
+				expect(mockStorage.getCredentialData).not.toHaveBeenCalled();
+				expect(mockEventService.emit).not.toHaveBeenCalled();
+			});
+
+			it('should propagate the identifier error when no fallback is configured', async () => {
+				mockIdentifier.resolve.mockRejectedValue(new Error('No identity in context'));
+
+				await expect(
+					resolver.getSecret(
+						'cred-1',
+						testHelpers.createContext(''),
+						testHelpers.createHandle(validOptions),
+					),
+				).rejects.toThrow('No identity in context');
+				expect(mockEventService.emit).not.toHaveBeenCalled();
+			});
+
+			it('should report the fallback when per-user data is unreadable', async () => {
+				mockStorage.getCredentialData.mockResolvedValue('encrypted-corrupted');
+				arrangeRows();
+				mockCipher.decryptV2
+					.mockResolvedValueOnce('not-json{{{')
+					.mockResolvedValueOnce('{"accessToken":"shared-token"}');
+
+				const miss = await getMiss();
+
+				await expect(miss.loadFallback()).resolves.toEqual({ accessToken: 'shared-token' });
+				expect(mockEventService.emit).toHaveBeenCalledWith(
+					'dynamic-credential-fallback-used',
+					expect.objectContaining({ fallbackCredentialId }),
+				);
+			});
+
+			it.each([
+				['is missing', null],
+				[
+					'has no data',
+					{ id: fallbackCredentialId, type: 'oAuth2Api', data: '' } as CredentialsEntity,
+				],
+			])('should throw a miss when the fallback credential %s', async (_label, row) => {
+				mockStorage.getCredentialData.mockResolvedValue(null);
+				arrangeRows(row);
+
+				const miss = await getMiss();
+
+				await expect(miss.loadFallback()).rejects.toThrow(CredentialResolverDataNotFoundError);
+				expect(mockLogger.error).toHaveBeenCalledWith(
+					'OAuth resolver fallback credential not found or empty',
+					expect.objectContaining({ fallbackCredentialId }),
+				);
+				expect(mockEventService.emit).not.toHaveBeenCalled();
+			});
+
+			it('should throw a miss when the fallback credential cannot be decrypted', async () => {
+				mockStorage.getCredentialData.mockResolvedValue(null);
+				arrangeRows();
+				mockCipher.decryptV2.mockRejectedValue(new Error('decrypt failed'));
+
+				const miss = await getMiss();
+
+				await expect(miss.loadFallback()).rejects.toThrow(CredentialResolverDataNotFoundError);
+				expect(mockEventService.emit).not.toHaveBeenCalled();
+			});
+
+			describe('fallback eligibility', () => {
+				beforeEach(() => {
+					mockStorage.getCredentialData.mockResolvedValue(null);
+					mockCipher.decryptV2.mockResolvedValue('{"accessToken":"shared-token"}');
+				});
+
+				it('should serve a fallback of the same type that the owning project can access', async () => {
+					arrangeRows();
+
+					const miss = await getMiss();
+
+					await expect(miss.loadFallback()).resolves.toEqual({ accessToken: 'shared-token' });
+					expect(mockSharedCredentialsRepository.findCredentialOwningProject).toHaveBeenCalledWith(
+						'cred-1',
+					);
+					expect(
+						mockSharedCredentialsRepository.getFilteredAccessibleCredentials,
+					).toHaveBeenCalledWith(['project-1'], [fallbackCredentialId]);
+				});
+
+				it('should serve a global fallback of the same type without a project check', async () => {
+					arrangeRows({ ...fallbackRow, isGlobal: true } as CredentialsEntity);
+
+					const miss = await getMiss();
+
+					await expect(miss.loadFallback()).resolves.toEqual({ accessToken: 'shared-token' });
+					expect(
+						mockSharedCredentialsRepository.findCredentialOwningProject,
+					).not.toHaveBeenCalled();
+				});
+
+				it('should refuse a fallback of a different credential type', async () => {
+					arrangeRows({
+						...fallbackRow,
+						type: 'httpHeaderAuth',
+						isGlobal: true,
+					} as CredentialsEntity);
+
+					const miss = await getMiss();
+
+					await expect(miss.loadFallback()).rejects.toThrow(CredentialResolverDataNotFoundError);
+					expect(mockCipher.decryptV2).not.toHaveBeenCalled();
+					expect(mockLogger.error).toHaveBeenCalledWith(
+						'OAuth resolver fallback credential has a different type',
+						expect.objectContaining({ fallbackCredentialId }),
+					);
+					expect(mockEventService.emit).not.toHaveBeenCalled();
+				});
+
+				it('should refuse a fallback that the owning project cannot access', async () => {
+					arrangeRows();
+					mockSharedCredentialsRepository.getFilteredAccessibleCredentials.mockResolvedValue([]);
+
+					const miss = await getMiss();
+
+					await expect(miss.loadFallback()).rejects.toThrow(CredentialResolverDataNotFoundError);
+					expect(mockCipher.decryptV2).not.toHaveBeenCalled();
+					expect(mockEventService.emit).not.toHaveBeenCalled();
+				});
+
+				it('should refuse a fallback when the requested credential has no owning project', async () => {
+					arrangeRows();
+					mockSharedCredentialsRepository.findCredentialOwningProject.mockResolvedValue(undefined);
+
+					const miss = await getMiss();
+
+					await expect(miss.loadFallback()).rejects.toThrow(CredentialResolverDataNotFoundError);
+					expect(
+						mockSharedCredentialsRepository.getFilteredAccessibleCredentials,
+					).not.toHaveBeenCalled();
+				});
+			});
 		});
 
 		describe('identifier routing', () => {
@@ -371,6 +697,30 @@ describe('OAuthCredentialResolver', () => {
 
 				expect(mockIdentifierUserInfo.resolve).toHaveBeenCalledWith(context, userInfoOptions);
 				expect(mockIdentifier.resolve).not.toHaveBeenCalled();
+			});
+
+			it('should use the JWT claim identifier when validation is oauth2-jwt-claim', async () => {
+				const context = testHelpers.createContext('access-token-xyz');
+				const jwtClaimOptions = {
+					metadataUri: 'https://auth.example.com/.well-known/openid-configuration',
+					subjectClaim: 'oid',
+					validation: 'oauth2-jwt-claim' as const,
+					audience: 'api://n8n',
+				};
+				const handle = testHelpers.createHandle(jwtClaimOptions);
+
+				mockIdentifierJwtClaim.resolve.mockResolvedValue('jwt-subject-789');
+				mockStorage.getCredentialData.mockResolvedValue('encrypted-data');
+				mockCipher.decryptV2.mockResolvedValue('{"apiKey":"test-key"}');
+
+				await resolver.getSecret('cred-123', context, handle);
+
+				expect(mockIdentifierJwtClaim.resolve).toHaveBeenCalledWith(
+					context,
+					expect.objectContaining(jwtClaimOptions),
+				);
+				expect(mockIdentifier.resolve).not.toHaveBeenCalled();
+				expect(mockIdentifierUserInfo.resolve).not.toHaveBeenCalled();
 			});
 
 			it('should route validateOptions to correct identifier based on validation method', async () => {

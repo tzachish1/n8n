@@ -23,6 +23,7 @@ import { carriesN8nIdentity } from '../credential-resolvers/identifiers/n8n-iden
 import { DynamicCredentialResolverRepository } from '../database/repositories/credential-resolver.repository';
 import { CredentialStorageError } from '../errors/credential-storage.error';
 import { N8nIdentityNotSupportedError } from '../errors/n8n-identity-not-supported.error';
+import { fingerprintIdentity } from '../utils/identity-fingerprint';
 
 @Service()
 export class DynamicCredentialStorageService implements IDynamicCredentialStorageProvider {
@@ -117,6 +118,7 @@ export class DynamicCredentialStorageService implements IDynamicCredentialStorag
 				credentialId: credentialStoreMetadata.id,
 				resolverId,
 				resolverSource: credentialStoreMetadata.resolverId ? 'credential' : 'workflow',
+				identityFingerprint: fingerprintIdentity(credentialContext.identity),
 			});
 		} catch (error) {
 			this.logger.error('Failed to store dynamic credentials data', {

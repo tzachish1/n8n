@@ -36,6 +36,16 @@ export class CredentialIdConflictError extends UserError {
 
 const SORTABLE_COLUMNS = new Set(['id', 'name', 'createdAt', 'updatedAt']);
 
+/** What writing tokens into a resolvable credential for a user needs. */
+const RESOLVABLE_CREDENTIAL_FIELDS: Array<keyof CredentialsEntity> = [
+	'id',
+	'name',
+	'type',
+	'data',
+	'isResolvable',
+	'resolverId',
+];
+
 /**
  * An import payload the clearance can bind to: `type` is what the subject hashes, and `id` is
  * concrete rather than the function form a `QueryDeepPartialEntity` would otherwise allow.
@@ -163,6 +173,29 @@ export class CredentialsRepository extends BaseRepository<CredentialsEntity> {
 		if (ids.length === 0) return false;
 		const count = await this.count({ where: { id: In(ids), isResolvable: true } });
 		return count > 0;
+	}
+
+	/** Resolvable credentials that name one of `resolverIds` as their own resolver. */
+	async findResolvableByResolverIds(resolverIds: string[]): Promise<CredentialsEntity[]> {
+		if (resolverIds.length === 0) return [];
+
+		return await this.find({
+			where: this.excludePendingAuthorization({
+				isResolvable: true,
+				resolverId: In(resolverIds),
+			}),
+			select: RESOLVABLE_CREDENTIAL_FIELDS,
+		});
+	}
+
+	/** The resolvable credentials among `ids`. */
+	async findResolvableByIds(ids: string[]): Promise<CredentialsEntity[]> {
+		if (ids.length === 0) return [];
+
+		return await this.find({
+			where: this.excludePendingAuthorization({ isResolvable: true, id: In(ids) }),
+			select: RESOLVABLE_CREDENTIAL_FIELDS,
+		});
 	}
 
 	async existsById(id: string, ctx: OperationContext = {}) {

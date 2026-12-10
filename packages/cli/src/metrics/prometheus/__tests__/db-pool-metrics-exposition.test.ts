@@ -35,6 +35,7 @@ import type { PrometheusSsrfMetricsService } from '../ssrf-metrics.service';
 import type { PrometheusExecutionLedgerMetricsService } from '../execution-ledger-metrics.service';
 import type { PrometheusExecutionLimitsMetricsService } from '../execution-limits-metrics.service';
 import type { PrometheusMemoryGuardMetricsService } from '../memory-guard-metrics.service';
+import type { PrometheusOidcLazySeedMetricsService } from '../oidc-lazy-seed-metrics.service';
 import type { PrometheusSystemTaskMetricsService } from '../system-task-metrics.service';
 import type { PrometheusTokenExchangeMetricsService } from '../token-exchange-metrics.service';
 import type { PrometheusVersionMetricsService } from '../version-metrics.service';
@@ -67,6 +68,7 @@ describe('database pool metrics exposition', () => {
 		version: mock<PrometheusVersionMetricsService>({ enabled: false }),
 		defaultMetrics: mock<PrometheusDefaultMetricsService>({ enabled: false }),
 		tokenExchange: mock<PrometheusTokenExchangeMetricsService>({ enabled: false }),
+		oidcLazySeed: mock<PrometheusOidcLazySeedMetricsService>({ enabled: false }),
 		ssrf: mock<PrometheusSsrfMetricsService>({ enabled: false }),
 		dnsCache: mock<PrometheusDnsCacheMetricsService>({ enabled: false }),
 		webhook: mock<PrometheusWebhookAndFormMetricsService>({ enabled: false }),
@@ -143,6 +145,7 @@ describe('database pool metrics exposition', () => {
 			disabledCollectors.version,
 			disabledCollectors.defaultMetrics,
 			disabledCollectors.tokenExchange,
+			disabledCollectors.oidcLazySeed,
 			disabledCollectors.ssrf,
 			disabledCollectors.dnsCache,
 			disabledCollectors.webhook,

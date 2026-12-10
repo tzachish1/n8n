@@ -32,6 +32,19 @@ const SCIM_SETTINGS_AUDIT_EVENTS = {
 type WorkflowExecutedEvent = RelayEventMap['workflow-executed'];
 type WorkflowExecutedEventWithUser = WorkflowExecutedEvent & { user: UserLike };
 
+// Preserve the audit mode labels used by existing dashboards.
+const sourceToMode: Record<WorkflowExecutedEvent['source'], WorkflowExecuteMode> = {
+	'user-manual': 'manual',
+	'user-retry': 'retry',
+	webhook: 'webhook',
+	trigger: 'trigger',
+	error: 'error',
+	cli: 'cli',
+	integrated: 'integrated',
+	evaluation: 'internal',
+	chat: 'manual',
+};
+
 function hasUser(event: WorkflowExecutedEvent): event is WorkflowExecutedEventWithUser {
 	return event.user !== undefined;
 }
@@ -144,6 +157,13 @@ export class LogStreamingEventRelay extends EventRelay {
 			'user-logged-out': (event) => this.userLoggedOut(event),
 			'user-login-failed': (event) => this.userLoginFailed(event),
 			'user-login-email-conflict': (event) => this.userLoginEmailConflict(event),
+			'oidc-graph-token-captured': (event) => this.oidcGraphTokenCaptured(event),
+			'oidc-graph-token-seed-failed': (event) => this.oidcGraphTokenSeedFailed(event),
+			'oidc-graph-token-skipped': (event) => this.oidcGraphTokenSkipped(event),
+			'oidc-graph-token-lazy-seeded': (event) => this.oidcGraphTokenLazySeeded(event),
+			'oidc-graph-token-lazy-seed-failed': (event) => this.oidcGraphTokenLazySeedFailed(event),
+			'oidc-graph-token-lazy-seed-skipped': (event) => this.oidcGraphTokenLazySeedSkipped(event),
+			'dynamic-credential-fallback-used': (event) => this.dynamicCredentialFallbackUsed(event),
 			'sso-settings-updated': (event) => this.ssoSettingsUpdated(event),
 			'user-invite-email-click': (event) => this.userInviteEmailClick(event),
 			'user-password-reset-email-click': (event) => this.userPasswordResetEmailClick(event),
@@ -644,6 +664,7 @@ export class LogStreamingEventRelay extends EventRelay {
 				projectId,
 				projectName,
 				source,
+				mode: sourceToMode[source],
 				...(loginId !== undefined && { loginId }),
 			},
 		});
@@ -667,6 +688,7 @@ export class LogStreamingEventRelay extends EventRelay {
 				projectId,
 				projectName,
 				source,
+				mode: sourceToMode[source],
 				...(loginId !== undefined && { loginId }),
 			},
 		});
@@ -690,6 +712,8 @@ export class LogStreamingEventRelay extends EventRelay {
 		nodeId,
 		nodeName,
 		nodeType,
+		projectId,
+		mode,
 	}: RelayEventMap['node-pre-execute']) {
 		void this.eventBus.sendNodeEvent({
 			eventName: 'n8n.node.started',
@@ -700,6 +724,8 @@ export class LogStreamingEventRelay extends EventRelay {
 				nodeType,
 				nodeName,
 				nodeId,
+				projectId,
+				mode,
 			},
 		});
 	}
@@ -710,6 +736,8 @@ export class LogStreamingEventRelay extends EventRelay {
 		nodeType,
 		nodeName,
 		nodeId,
+		projectId,
+		mode,
 	}: RelayEventMap['node-post-execute']) {
 		void this.eventBus.sendNodeEvent({
 			eventName: 'n8n.node.finished',
@@ -720,6 +748,8 @@ export class LogStreamingEventRelay extends EventRelay {
 				nodeType,
 				nodeName,
 				nodeId,
+				projectId,
+				mode,
 			},
 		});
 	}
@@ -840,6 +870,57 @@ export class LogStreamingEventRelay extends EventRelay {
 		void this.eventBus.sendAuditEvent({
 			eventName: 'n8n.audit.sso.settings.updated',
 			payload: { ...user, protocol, loginEnabled, fieldsChanged, publicApi },
+		});
+	}
+
+	private oidcGraphTokenCaptured(event: RelayEventMap['oidc-graph-token-captured']) {
+		void this.eventBus.sendAuditEvent({
+			eventName: 'n8n.audit.user.graph-token.captured',
+			payload: event,
+		});
+	}
+
+	private oidcGraphTokenSeedFailed(event: RelayEventMap['oidc-graph-token-seed-failed']) {
+		void this.eventBus.sendAuditEvent({
+			eventName: 'n8n.audit.user.graph-token.seed-failed',
+			payload: event,
+		});
+	}
+
+	private oidcGraphTokenSkipped(event: RelayEventMap['oidc-graph-token-skipped']) {
+		void this.eventBus.sendAuditEvent({
+			eventName: 'n8n.audit.user.graph-token.skipped',
+			payload: event,
+		});
+	}
+
+	private oidcGraphTokenLazySeeded(event: RelayEventMap['oidc-graph-token-lazy-seeded']) {
+		void this.eventBus.sendAuditEvent({
+			eventName: 'n8n.audit.user.graph-token.lazy-seeded',
+			payload: event,
+		});
+	}
+
+	private oidcGraphTokenLazySeedFailed(event: RelayEventMap['oidc-graph-token-lazy-seed-failed']) {
+		void this.eventBus.sendAuditEvent({
+			eventName: 'n8n.audit.user.graph-token.lazy-seed-failed',
+			payload: event,
+		});
+	}
+
+	private oidcGraphTokenLazySeedSkipped(
+		event: RelayEventMap['oidc-graph-token-lazy-seed-skipped'],
+	) {
+		void this.eventBus.sendAuditEvent({
+			eventName: 'n8n.audit.user.graph-token.lazy-seed-skipped',
+			payload: event,
+		});
+	}
+
+	private dynamicCredentialFallbackUsed(event: RelayEventMap['dynamic-credential-fallback-used']) {
+		void this.eventBus.sendAuditEvent({
+			eventName: 'n8n.audit.dynamic-credential.fallback-used',
+			payload: event,
 		});
 	}
 

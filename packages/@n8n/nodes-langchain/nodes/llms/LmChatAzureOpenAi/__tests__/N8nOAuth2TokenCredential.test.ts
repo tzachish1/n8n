@@ -214,6 +214,153 @@ describe('N8nOAuth2TokenCredential', () => {
 
 			await expect(credential.getToken()).rejects.toThrow(NodeOperationError);
 		});
+
+		// The credential pins the v1.0 URL, but an admin overwrite can point it at v2.0, which
+		// reads the audience from `scope` and rejects `resource`.
+		describe('on the v2.0 token endpoint', () => {
+			const v2TokenUrl = `https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token`;
+			const initOptions = (): ClientOAuth2Options => MockClientOAuth2.init.mock.calls[0][0];
+
+			it('requests the audience as a .default scope, without resource', async () => {
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					accessTokenUrl: v2TokenUrl,
+				});
+
+				await credential.getToken();
+
+				expect(initOptions().scopes).toEqual([`${AZURE_OPENAI_INFERENCE_AUDIENCE}/.default`]);
+				expect(initOptions().additionalBodyProperties).toBeUndefined();
+				expect(initOptions().accessTokenUri).toBe(v2TokenUrl);
+			});
+
+			it('requests the audience passed to the constructor', async () => {
+				credential = new N8nOAuth2TokenCredential(
+					mockNode,
+					{ ...mockCredential, accessTokenUrl: v2TokenUrl },
+					AZURE_AI_FOUNDRY_AUDIENCE,
+				);
+
+				await credential.getToken();
+
+				expect(initOptions().scopes).toEqual([`${AZURE_AI_FOUNDRY_AUDIENCE}/.default`]);
+			});
+
+			it('still hands the egress filter to the token client', async () => {
+				const egressFilter = vi.fn();
+				credential = new N8nOAuth2TokenCredential(
+					mockNode,
+					{ ...mockCredential, accessTokenUrl: v2TokenUrl },
+					undefined,
+					egressFilter as never,
+				);
+
+				await credential.getToken();
+
+				expect(initOptions().ssrfBridge).toBe(egressFilter);
+			});
+
+			it('still reports the expiry in epoch milliseconds', async () => {
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					accessTokenUrl: v2TokenUrl,
+				});
+				const before = Date.now();
+
+				const result = await credential.getToken();
+
+				expect(result?.expiresOnTimestamp).toBeGreaterThanOrEqual(before + 3599 * 1000);
+			});
+
+			it('still refuses a multi-tenant alias before contacting Entra', async () => {
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					accessTokenUrl: v2TokenUrl,
+					tenantId: 'organizations',
+				});
+
+				await expect(credential.getToken()).rejects.toThrow('Tenant ID cannot be "organizations"');
+				expect(mockGetToken).not.toHaveBeenCalled();
+			});
+		});
+
+		// A gateway can validate tokens issued to its own app registration rather than to
+		// Cognitive Services.
+		describe('with custom scopes behind API Management', () => {
+			const gatewayCredential = {
+				useApim: true,
+				apimBasePath: 'https://my-apim.azure-api.net',
+				customScopes: true,
+				scope: 'openid offline_access api://gateway-app/.default',
+			};
+			const initOptions = (): ClientOAuth2Options => MockClientOAuth2.init.mock.calls[0][0];
+
+			it('requests the custom audience as resource on v1.0', async () => {
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					...gatewayCredential,
+				});
+
+				await credential.getToken();
+
+				expect(initOptions().additionalBodyProperties).toEqual({ resource: 'api://gateway-app' });
+			});
+
+			it('requests the custom audience as a .default scope on v2.0', async () => {
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					...gatewayCredential,
+					accessTokenUrl: `https://login.microsoftonline.com/${TENANT_ID}/oauth2/v2.0/token`,
+				});
+
+				await credential.getToken();
+
+				expect(initOptions().scopes).toEqual(['api://gateway-app/.default']);
+				expect(initOptions().additionalBodyProperties).toBeUndefined();
+			});
+
+			it('keeps the default audience when the scopes name no resource', async () => {
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					...gatewayCredential,
+					scope: 'openid offline_access',
+				});
+
+				await credential.getToken();
+
+				expect(initOptions().additionalBodyProperties).toEqual({
+					resource: `${AZURE_OPENAI_INFERENCE_AUDIENCE}/`,
+				});
+			});
+
+			it('keeps the default audience without API Management', async () => {
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					...gatewayCredential,
+					useApim: false,
+				});
+
+				await credential.getToken();
+
+				expect(initOptions().additionalBodyProperties).toEqual({
+					resource: `${AZURE_OPENAI_INFERENCE_AUDIENCE}/`,
+				});
+			});
+
+			it('never replaces the Foundry audience the deployments listing needs', async () => {
+				credential = new N8nOAuth2TokenCredential(
+					mockNode,
+					{ ...mockCredential, ...gatewayCredential },
+					AZURE_AI_FOUNDRY_AUDIENCE,
+				);
+
+				await credential.getToken();
+
+				expect(initOptions().additionalBodyProperties).toEqual({
+					resource: `${AZURE_AI_FOUNDRY_AUDIENCE}/`,
+				});
+			});
+		});
 	});
 
 	describe('through getBearerTokenProvider', () => {
@@ -281,6 +428,75 @@ describe('N8nOAuth2TokenCredential', () => {
 				resourceName: 'test-resource',
 				endpointType: 'foundry',
 				foundryEndpoint: 'https://test.services.ai.azure.com/openai/v1',
+			});
+		});
+
+		describe('with API Management', () => {
+			const gatewayFields = {
+				useApim: true,
+				apimBasePath: 'https://my-apim.azure-api.net/',
+				apimQueryParams: { params: [{ name: 'subscription-key', value: 'query-secret' }] },
+				apimHeaders: { headers: [{ name: 'Ocp-Apim-Subscription-Key', value: 'header-secret' }] },
+			};
+			const apim = {
+				basePath: 'https://my-apim.azure-api.net',
+				queryParams: { 'subscription-key': 'query-secret' },
+				headers: { 'Ocp-Apim-Subscription-Key': 'header-secret' },
+			};
+
+			it('should carry the gateway for a classic credential, with no placeholder resource', async () => {
+				// The resource fields are hidden in gateway mode, so the runtime does not pass them
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					...gatewayFields,
+					endpoint: undefined,
+					resourceName: undefined,
+				});
+
+				const result = await credential.getDeploymentDetails();
+
+				expect(result).toEqual({
+					apiVersion: '2023-05-15',
+					endpoint: undefined,
+					resourceName: '',
+					apim,
+				});
+			});
+
+			it('should carry the gateway for a Foundry credential', async () => {
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					...gatewayFields,
+					endpointType: 'foundry',
+				});
+
+				const result = await credential.getDeploymentDetails();
+
+				expect(result).toEqual(expect.objectContaining({ endpointType: 'foundry', apim }));
+			});
+
+			it('should not carry a gateway when API Management is off', async () => {
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					...gatewayFields,
+					useApim: false,
+				});
+
+				const result = await credential.getDeploymentDetails();
+
+				expect(result).not.toHaveProperty('apim');
+			});
+
+			it('should require the gateway URL', async () => {
+				credential = new N8nOAuth2TokenCredential(mockNode, {
+					...mockCredential,
+					...gatewayFields,
+					apimBasePath: '',
+				});
+
+				await expect(credential.getDeploymentDetails()).rejects.toThrow(
+					'APIM Endpoint is missing in the selected credential',
+				);
 			});
 		});
 	});

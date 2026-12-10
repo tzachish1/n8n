@@ -22,6 +22,7 @@ import { PrometheusInstanceAiMetricsService } from './instance-ai-metrics.servic
 import { PrometheusInstanceRoleMetricsService } from './instance-role-metrics.service';
 import { PrometheusMcpPostSaveMetricsService } from './mcp-post-save-metrics.service';
 import { PrometheusMemoryGuardMetricsService } from './memory-guard-metrics.service';
+import { PrometheusOidcLazySeedMetricsService } from './oidc-lazy-seed-metrics.service';
 import { PrometheusPollTriggerMetricsService } from './poll-trigger-metrics.service';
 import { PrometheusPssMetricsService } from './pss-metrics.service';
 import { PrometheusQueueMetricsService } from './queue-metrics.service';
@@ -58,6 +59,7 @@ export class PrometheusMetricsService {
 		version: PrometheusVersionMetricsService,
 		defaultMetrics: PrometheusDefaultMetricsService,
 		tokenExchange: PrometheusTokenExchangeMetricsService,
+		oidcLazySeed: PrometheusOidcLazySeedMetricsService,
 		ssrf: PrometheusSsrfMetricsService,
 		dnsCache: PrometheusDnsCacheMetricsService,
 		webhook: PrometheusWebhookAndFormMetricsService,
@@ -91,6 +93,7 @@ export class PrometheusMetricsService {
 			version,
 			defaultMetrics,
 			tokenExchange,
+			oidcLazySeed,
 			ssrf,
 			dnsCache,
 			webhook,

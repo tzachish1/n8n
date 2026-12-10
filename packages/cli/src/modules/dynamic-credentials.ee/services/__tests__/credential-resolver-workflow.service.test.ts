@@ -10,6 +10,7 @@ import type { WorkflowFinderService } from '@/workflows/workflow-finder.service'
 
 import { DynamicCredentialResolver } from '../../database/entities/credential-resolver';
 import type { DynamicCredentialResolverRepository } from '../../database/repositories/credential-resolver.repository';
+import { CredentialResolverFallbackAvailableError } from '../../errors/credential-resolver-fallback-available.error';
 import type { DynamicCredentialResolverRegistry } from '../credential-resolver-registry.service';
 import { CredentialResolverWorkflowService } from '../credential-resolver-workflow.service';
 
@@ -291,6 +292,48 @@ describe('CredentialResolverWorkflowService', () => {
 				credentialType: 'oauth2Api',
 			});
 		});
+
+		it.each([
+			['configured', 'the fallback credential loads', async () => ({ token: 'fallback' })],
+			[
+				'missing',
+				'the fallback credential cannot load',
+				async () => await Promise.reject(new Error('Fallback not available')),
+			],
+		])(
+			'should return %s status on a per-user miss when %s',
+			async (expectedStatus, _label, loadFallback) => {
+				mockWorkflowRepository.get.mockResolvedValue(
+					createMockWorkflow({
+						nodes: [
+							createMockNode({ credentials: { oauth2Api: { id: 'cred-1', name: 'OAuth2 API' } } }),
+						],
+						settings: { credentialResolverId: 'resolver-1' },
+					}),
+				);
+				mockCredentialRepository.find.mockResolvedValue([
+					createMockCredential({ id: 'cred-1', type: 'oauth2Api', name: 'OAuth2 API' }),
+				]);
+				mockResolverRepository.findOneBy.mockResolvedValue(
+					createMockResolver({ id: 'resolver-1' }),
+				);
+				mockResolverRegistry.getResolverByTypename.mockReturnValue(mockResolverImplementation);
+				mockCipher.decryptV2.mockResolvedValue(JSON.stringify({ prefix: 'test' }));
+				const fallbackLoader = vi.fn(loadFallback);
+				mockResolverImplementation.getSecret.mockRejectedValue(
+					new CredentialResolverFallbackAvailableError(fallbackLoader),
+				);
+
+				const result = await service.getWorkflowStatus('workflow-1', {
+					identity: 'token-123',
+					version: 1 as const,
+					metadata: {},
+				});
+
+				expect(fallbackLoader).toHaveBeenCalledTimes(1);
+				expect(result[0]).toMatchObject({ credentialId: 'cred-1', status: expectedStatus });
+			},
+		);
 
 		it('should use credential-level resolver when present', async () => {
 			const mockWorkflow = createMockWorkflow({

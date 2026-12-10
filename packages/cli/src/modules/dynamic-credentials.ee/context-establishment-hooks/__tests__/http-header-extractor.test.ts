@@ -241,6 +241,7 @@ describe('HttpHeaderExtractor', () => {
 						identity: 'my-jwt-token',
 						metadata: { source: 'http-header', headerName: 'authorization' },
 					},
+					identityIsTriggeringUser: false,
 				});
 				expect(result.triggerItems).toBeDefined();
 			});
@@ -258,6 +259,7 @@ describe('HttpHeaderExtractor', () => {
 						identity: 'uppercase-token',
 						metadata: { source: 'http-header', headerName: 'authorization' },
 					},
+					identityIsTriggeringUser: false,
 				});
 				expect(result.triggerItems).toBeDefined();
 			});
@@ -279,6 +281,7 @@ describe('HttpHeaderExtractor', () => {
 						identity: 'abc123xyz',
 						metadata: { source: 'http-header', headerName: 'x-api-key' },
 					},
+					identityIsTriggeringUser: false,
 				});
 				expect(result.triggerItems).toBeDefined();
 			});
@@ -297,6 +300,7 @@ describe('HttpHeaderExtractor', () => {
 						identity: 'token123',
 						metadata: { source: 'http-header', headerName: 'authorization' },
 					},
+					identityIsTriggeringUser: false,
 				});
 				expect(result.triggerItems).toBeDefined();
 			});

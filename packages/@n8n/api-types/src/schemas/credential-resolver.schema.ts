@@ -12,12 +12,21 @@ export const credentialResolverNameSchema = z.string().trim().min(1).max(255);
 export const credentialResolverTypeNameSchema = z.string().trim().min(1).max(255);
 export const credentialResolverConfigSchema = z.record(z.unknown());
 
+/**
+ * Marks a resolver as a target for OIDC-driven credential seeding; `null`/omitted
+ * opts out. An enum rather than a boolean so other capture sources need no migration.
+ */
+export const OIDC_SEED_SOURCES = ['oidc'] as const;
+export type OidcSeedSource = (typeof OIDC_SEED_SOURCES)[number];
+export const oidcSeedSourceSchema = z.enum(OIDC_SEED_SOURCES).nullable().optional();
+
 export const credentialResolverSchema = z.object({
 	id: credentialResolverIdSchema,
 	name: credentialResolverNameSchema,
 	type: credentialResolverTypeNameSchema,
 	config: z.string(), // Encrypted config
 	decryptedConfig: credentialResolverConfigSchema.optional(),
+	oidcSeedSource: oidcSeedSourceSchema,
 	createdAt: z.coerce.date(),
 	updatedAt: z.coerce.date(),
 });

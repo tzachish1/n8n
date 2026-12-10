@@ -1,3 +1,4 @@
+import type { WorkflowExecuteMode } from 'n8n-workflow';
 import { EventMessageTypeNames } from 'n8n-workflow';
 
 import type { EventNamesNodeType } from '.';
@@ -16,6 +17,8 @@ export interface EventPayloadNode extends AbstractEventPayload {
 	workflowId?: string;
 	workflowName: string;
 	nodeType?: string;
+	projectId?: string;
+	mode?: WorkflowExecuteMode;
 }
 
 export interface EventMessageNodeOptions extends AbstractEventMessageOptions {

@@ -212,9 +212,12 @@ export {
 	credentialResolverTypeSchema,
 	credentialResolverTypesSchema,
 	credentialResolverAffectedWorkflowsSchema,
+	OIDC_SEED_SOURCES,
+	oidcSeedSourceSchema,
 	type CredentialResolver,
 	type CredentialResolverType,
 	type CredentialResolverAffectedWorkflow,
+	type OidcSeedSource,
 } from './schemas/credential-resolver.schema';
 export {
 	WORKFLOW_VERSION_NAME_MAX_LENGTH,

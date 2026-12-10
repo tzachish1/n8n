@@ -70,7 +70,7 @@ export class ProvisioningService {
 		return this.provisioningConfig;
 	}
 
-	async provisionInstanceRoleForUser(user: User, roleSlug: unknown) {
+	async provisionInstanceRoleForUser(user: Person, roleSlug: unknown) {
 		if (!(await this.isInstanceRoleProvisioningEnabled())) {
 			return;
 		}
@@ -110,10 +110,24 @@ export class ProvisioningService {
 
 		// No need to update record if the role hasn't changed
 		if (user.role.slug !== dbRole.slug) {
+			const previousRole = user.role.slug;
 			await this.userService.changeUserRole(user, { newRoleName: dbRole.slug });
+
+			this.logger.info('SSO instance role provisioning: user role updated', {
+				userId: user.id,
+				userEmail: user.email,
+				previousRole,
+				newRole: dbRole.slug,
+			});
 
 			this.eventService.emit('sso-user-instance-role-updated', {
 				userId: user.id,
+				role: dbRole.slug,
+			});
+		} else {
+			this.logger.debug('SSO instance role provisioning: role unchanged', {
+				userId: user.id,
+				userEmail: user.email,
 				role: dbRole.slug,
 			});
 		}
@@ -124,7 +138,7 @@ export class ProvisioningService {
 	 * applying the configured default condition when the claim is missing or
 	 * unrecognised. Returns null when no role should be assigned.
 	 */
-	private async resolveClaimedInstanceRole(user: User, roleSlug: unknown): Promise<Role | null> {
+	private async resolveClaimedInstanceRole(user: Person, roleSlug: unknown): Promise<Role | null> {
 		if (typeof roleSlug === 'string') {
 			const dbRole = await this.roleRepository.findOne({ where: { slug: roleSlug } });
 			if (dbRole?.roleType === 'global') {
@@ -456,20 +470,22 @@ export class ProvisioningService {
 	async loadConfigurationFromDatabase(): Promise<ProvisioningConfigDto | undefined> {
 		const configFromDB = await this.settingsRepository.findByKey(PROVISIONING_PREFERENCES_DB_KEY);
 
-		if (configFromDB) {
-			try {
-				const configValue = jsonParse<ProvisioningConfigDto>(configFromDB.value);
+		if (!configFromDB) return undefined;
 
-				return ProvisioningConfigDto.parse(configValue);
-			} catch (error) {
-				this.logger.warn(
-					'Failed to load Provisioning configuration from database, falling back to default configuration.',
+		try {
+			const configValue = jsonParse<Record<string, unknown>>(configFromDB.value);
 
-					{ error },
-				);
-			}
+			// Rows written by older versions can lack fields that are now required
+			// (e.g. `scopesUseExpressionMapping`). Merging env defaults underneath keeps
+			// them valid instead of discarding the whole row.
+			return ProvisioningConfigDto.parse({ ...this.globalConfig.sso.provisioning, ...configValue });
+		} catch (error) {
+			this.logger.warn(
+				'Failed to load Provisioning configuration from database, falling back to default configuration.',
+				{ error },
+			);
+			return undefined;
 		}
-		return undefined;
 	}
 
 	async loadConfig(): Promise<ProvisioningConfigDto> {

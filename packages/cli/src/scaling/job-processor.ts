@@ -244,6 +244,7 @@ export class JobProcessor {
 			pushRef,
 			pushRefUserId: job.data.pushRefUserId,
 			userId: execution.data.manualData?.userId,
+			projectId: job.data.projectId,
 			source: execution.data.manualData?.source,
 			suppressErrorWorkflow: execution.data.manualData?.suppressErrorWorkflow,
 		};

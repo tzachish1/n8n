@@ -212,6 +212,7 @@ describe('LmChatAzureOpenAi', () => {
 
 			expect(vi.mocked(N8nLlmTracing)).toHaveBeenCalledWith(ctx, {
 				tokensUsageParser: openAiTokensUsageParser,
+				redactedHeaders: [],
 			});
 		});
 
@@ -222,6 +223,7 @@ describe('LmChatAzureOpenAi', () => {
 
 			expect(vi.mocked(N8nLlmTracing)).toHaveBeenCalledWith(ctx, {
 				tokensUsageParser: openAiTokensUsageParser,
+				redactedHeaders: [],
 			});
 		});
 
@@ -753,6 +755,237 @@ describe('LmChatAzureOpenAi', () => {
 				model: 'gpt-4o',
 				azureOpenAIApiDeploymentName: 'gpt-4o',
 			});
+		});
+	});
+
+	describe('Azure API Management', () => {
+		const gateway = 'https://my-apim.azure-api.net/my-api';
+		// The resource fields are hidden in gateway mode, so the runtime does not pass them.
+		const gatewayFields = {
+			useApim: true,
+			apimBasePath: `${gateway}/`,
+			apimQueryParams: { params: [{ name: 'subscription-key', value: 'query-secret' }] },
+			apimHeaders: { headers: [{ name: 'Ocp-Apim-Subscription-Key', value: 'header-secret' }] },
+		};
+		const apiKeyGateway = {
+			apiKey: 'test-key',
+			apiVersion: '2024-08-01-preview',
+			...gatewayFields,
+		};
+		const entraGateway = {
+			apiVersion: '2024-08-01-preview',
+			tenantId: '8f2a1b3c-4d5e-6f70-8192-a3b4c5d6e7f8',
+			...gatewayFields,
+		};
+		const foundryGateway = { apiKey: 'test-key', endpointType: 'foundry', ...gatewayFields };
+
+		type ClientFetch = (input: string, init?: RequestInit) => Promise<unknown>;
+
+		/** Calls the fetch a client was built with and returns what reached the transport. */
+		const sendThrough = async (fetchImpl: unknown, url: string) => {
+			expect(fetchImpl).toBeInstanceOf(Function);
+			await (fetchImpl as ClientFetch)(url, { headers: { 'x-test': '1' } });
+			const [sentUrl, sentInit] = vi.mocked(aiClientFetch).mock.calls[0];
+			return { url: new URL(String(sentUrl)), headers: new Headers(sentInit?.headers) };
+		};
+
+		const expectGatewayValuesSent = (sent: { url: URL; headers: Headers }) => {
+			expect(sent.url.searchParams.get('subscription-key')).toBe('query-secret');
+			expect(sent.headers.get('Ocp-Apim-Subscription-Key')).toBe('header-secret');
+			expect(sent.headers.get('x-test')).toBe('1');
+		};
+
+		it.each([
+			['API key', 'azureOpenAiApi', apiKeyGateway, 'test-key'],
+			['Entra ID', 'azureEntraCognitiveServicesOAuth2Api', entraGateway, ''],
+		])(
+			'sends a classic deployment through the gateway (%s)',
+			async (_, authentication, credential, apiKey) => {
+				const ctx = setupMockContext(authentication, credential);
+
+				await new LmChatAzureOpenAi().supplyData.call(ctx, 0);
+
+				const params = vi.mocked(AzureChatOpenAI).mock.calls[0][0];
+				expect(params).toMatchObject({
+					azureOpenAIEndpoint: gateway,
+					azureOpenAIApiInstanceName: '',
+					azureOpenAIApiVersion: '2024-08-01-preview',
+					azureOpenAIApiKey: apiKey,
+				});
+				expect(params?.configuration).not.toHaveProperty('defaultQuery');
+				expect(params?.configuration).not.toHaveProperty('defaultHeaders');
+				expectGatewayValuesSent(
+					await sendThrough(
+						params?.configuration?.fetch,
+						`${gateway}/openai/deployments/gpt-4o/chat/completions?api-version=2024-08-01-preview`,
+					),
+				);
+				// The egress decision is made for the host the client dials
+				expect(vi.mocked(getProxyAgent)).toHaveBeenCalledWith(
+					gateway,
+					expect.any(Object),
+					ctx.helpers.getSecureEgressFilter(),
+				);
+			},
+		);
+
+		it('keeps a query parameter the client already set on the request', async () => {
+			const ctx = setupMockContext('azureOpenAiApi', {
+				...apiKeyGateway,
+				apimQueryParams: { params: [{ name: 'api-version', value: 'from-gateway' }] },
+			});
+
+			await new LmChatAzureOpenAi().supplyData.call(ctx, 0);
+
+			const sent = await sendThrough(
+				vi.mocked(AzureChatOpenAI).mock.calls[0][0]?.configuration?.fetch,
+				`${gateway}/openai/deployments/gpt-4o/chat/completions?api-version=2024-08-01-preview`,
+			);
+			expect(sent.url.searchParams.getAll('api-version')).toEqual(['2024-08-01-preview']);
+		});
+
+		it('hides the gateway header values from the tracing callback', async () => {
+			const ctx = setupMockContext('azureOpenAiApi', apiKeyGateway);
+
+			await new LmChatAzureOpenAi().supplyData.call(ctx, 0);
+
+			expect(vi.mocked(N8nLlmTracing)).toHaveBeenCalledWith(ctx, {
+				tokensUsageParser: openAiTokensUsageParser,
+				redactedHeaders: ['Ocp-Apim-Subscription-Key'],
+			});
+		});
+
+		it('does not include gateway header or query values in the serialized model', async () => {
+			const actualOpenAi =
+				await vi.importActual<typeof import('@langchain/openai')>('@langchain/openai');
+			const actualAnthropic =
+				await vi.importActual<typeof import('@langchain/anthropic')>('@langchain/anthropic');
+
+			const classicCtx = setupMockContext('azureOpenAiApi', apiKeyGateway);
+			await new LmChatAzureOpenAi().supplyData.call(classicCtx, 0);
+			const foundryCtx = setupMockContext('azureOpenAiApi', foundryGateway);
+			await new LmChatAzureOpenAi().supplyData.call(foundryCtx, 0);
+			const claudeCtx = setupMockContext('azureOpenAiApi', foundryGateway, {}, false, 'anthropic');
+			await new LmChatAzureOpenAi().supplyData.call(claudeCtx, 0);
+
+			const models = [
+				new actualOpenAi.AzureChatOpenAI(vi.mocked(AzureChatOpenAI).mock.calls[0][0]),
+				new actualOpenAi.ChatOpenAI(vi.mocked(ChatOpenAI).mock.calls[0][0]),
+				new actualAnthropic.ChatAnthropic(vi.mocked(ChatAnthropic).mock.calls[0][0]),
+			];
+
+			for (const model of models) {
+				const serialized = JSON.stringify(model.toJSON());
+				expect(serialized).not.toContain('header-secret');
+				expect(serialized).not.toContain('query-secret');
+			}
+		});
+
+		// LangChain keeps constructor fields for serialization, and the gateway config holds secrets.
+		it('does not hand the gateway config to the client constructor', async () => {
+			const ctx = setupMockContext('azureOpenAiApi', apiKeyGateway);
+
+			await new LmChatAzureOpenAi().supplyData.call(ctx, 0);
+
+			expect(vi.mocked(AzureChatOpenAI).mock.calls[0][0]).not.toHaveProperty('apim');
+		});
+
+		it('keeps the credential value of a gateway header the host environment replaced', async () => {
+			const previous = process.env.OPENAI_CUSTOM_HEADERS;
+			process.env.OPENAI_CUSTOM_HEADERS = 'Ocp-Apim-Subscription-Key: from-env';
+			try {
+				const ctx = setupMockContext('azureOpenAiApi', apiKeyGateway);
+				await new LmChatAzureOpenAi().supplyData.call(ctx, 0);
+				const fetchImpl = vi.mocked(AzureChatOpenAI).mock.calls[0][0]?.configuration?.fetch;
+				expect(fetchImpl).toBeDefined();
+
+				await fetchImpl!(`${gateway}/openai/deployments/gpt-4o/chat/completions`, {
+					headers: { 'Ocp-Apim-Subscription-Key': 'from-env', 'api-key': 'test-key' },
+				});
+
+				const headers = new Headers(vi.mocked(aiClientFetch).mock.calls[0][1]?.headers);
+				expect(headers.get('Ocp-Apim-Subscription-Key')).toBe('header-secret');
+				expect(headers.get('api-key')).toBe('test-key');
+			} finally {
+				if (previous === undefined) delete process.env.OPENAI_CUSTOM_HEADERS;
+				else process.env.OPENAI_CUSTOM_HEADERS = previous;
+			}
+		});
+
+		it('leaves the client options untouched for a direct credential', async () => {
+			const ctx = setupMockContext('azureOpenAiApi', apiKeyCredential);
+
+			await new LmChatAzureOpenAi().supplyData.call(ctx, 0);
+
+			const params = vi.mocked(AzureChatOpenAI).mock.calls[0][0];
+			expect(params?.configuration).not.toHaveProperty('defaultQuery');
+			expect(params?.configuration).not.toHaveProperty('defaultHeaders');
+			expect(params?.azureOpenAIApiInstanceName).toBe('my-resource');
+		});
+
+		it('sends a Foundry deployment through the gateway, on either API', async () => {
+			const ctx = setupMockContext('azureOpenAiApi', foundryGateway, {}, true);
+
+			await new LmChatAzureOpenAi().supplyData.call(ctx, 0);
+
+			const params = vi.mocked(ChatOpenAI).mock.calls[0][0];
+			expect(params).toMatchObject({
+				useResponsesApi: true,
+				configuration: { baseURL: `${gateway}/openai/v1` },
+			});
+			expect(params?.configuration).not.toHaveProperty('defaultQuery');
+			expect(params?.configuration).not.toHaveProperty('defaultHeaders');
+			expectGatewayValuesSent(
+				await sendThrough(params?.configuration?.fetch, `${gateway}/openai/v1/responses`),
+			);
+			expect(vi.mocked(AzureChatOpenAI)).not.toHaveBeenCalled();
+			expect(vi.mocked(getProxyAgent)).toHaveBeenCalledWith(
+				`${gateway}/openai/v1`,
+				expect.any(Object),
+				ctx.helpers.getSecureEgressFilter(),
+			);
+		});
+
+		it('sends a Claude deployment to the gateway, keeping its path prefix', async () => {
+			const ctx = setupMockContext('azureOpenAiApi', foundryGateway, {}, false, 'anthropic');
+
+			await new LmChatAzureOpenAi().supplyData.call(ctx, 0);
+
+			const params = vi.mocked(ChatAnthropic).mock.calls[0][0];
+			expect(params).toMatchObject({
+				anthropicApiUrl: `${gateway}/anthropic`,
+				anthropicApiKey: 'test-key',
+			});
+			expect(params?.clientOptions).not.toHaveProperty('defaultQuery');
+			expect(params?.clientOptions).not.toHaveProperty('defaultHeaders');
+			expectGatewayValuesSent(
+				await sendThrough(params?.clientOptions?.fetch, `${gateway}/anthropic/v1/messages`),
+			);
+			expect(vi.mocked(N8nLlmTracing)).toHaveBeenCalledWith(
+				ctx,
+				expect.objectContaining({ redactedHeaders: ['Ocp-Apim-Subscription-Key'] }),
+			);
+			expect(vi.mocked(getProxyAgent)).toHaveBeenCalledWith(
+				`${gateway}/anthropic`,
+				expect.any(Object),
+				ctx.helpers.getSecureEgressFilter(),
+			);
+		});
+
+		it('still refuses Claude on a classic gateway credential', async () => {
+			const ctx = setupMockContext('azureOpenAiApi', apiKeyGateway, {}, false, 'anthropic');
+
+			await expect(new LmChatAzureOpenAi().supplyData.call(ctx, 0)).rejects.toThrow(
+				'Claude deployments need a credential using the Microsoft Foundry endpoint type',
+			);
+		});
+
+		it('still refuses the Responses API on a classic gateway credential', async () => {
+			const ctx = setupMockContext('azureOpenAiApi', apiKeyGateway, {}, true);
+
+			await expect(new LmChatAzureOpenAi().supplyData.call(ctx, 0)).rejects.toThrow(
+				'The Responses API needs a credential using the Microsoft Foundry endpoint type',
+			);
 		});
 	});
 });

@@ -21,7 +21,7 @@ import { CREDENTIAL_RESOLVER_EDIT_MODAL_KEY } from '@/app/constants';
 import { useUIStore } from '@/app/stores/ui.store';
 import SaveButton from '@/app/components/SaveButton.vue';
 import { useRootStore } from '@n8n/stores/useRootStore';
-import type { CredentialResolver } from '@n8n/api-types';
+import type { CredentialResolver, OidcSeedSource } from '@n8n/api-types';
 import {
 	getCredentialResolver,
 	createCredentialResolver,
@@ -63,6 +63,9 @@ const isSaving = ref(false);
 const resolverName = ref('');
 const resolverType = ref('');
 const resolverConfig = ref<Record<string, unknown>>({});
+// N8nOption cannot hold `null`, so '' stands for "no seeding" until `save()`.
+const OIDC_SEED_SOURCE_NONE = '';
+const oidcSeedSource = ref<OidcSeedSource | typeof OIDC_SEED_SOURCE_NONE>(OIDC_SEED_SOURCE_NONE);
 const clearCredentials = ref<boolean | null>(null);
 const hasUnsavedChanges = ref(false);
 const errorMessage = ref<string>('');
@@ -234,6 +237,7 @@ const loadResolver = async () => {
 		resolverName.value = resolver.name;
 		resolverType.value = resolver.type;
 		resolverConfig.value = resolver.decryptedConfig || {};
+		oidcSeedSource.value = resolver.oidcSeedSource ?? OIDC_SEED_SOURCE_NONE;
 
 		// Store original values for change detection
 		originalResolverName.value = resolver.name;
@@ -288,10 +292,12 @@ const save = async () => {
 			type: string;
 			config: Record<string, unknown>;
 			clearCredentials?: boolean;
+			oidcSeedSource: OidcSeedSource | null;
 		} = {
 			name: resolverName.value.trim(),
 			type: resolverType.value,
 			config: resolverConfig.value,
+			oidcSeedSource: oidcSeedSource.value === OIDC_SEED_SOURCE_NONE ? null : oidcSeedSource.value,
 		};
 
 		// Include clearCredentials if non-name fields changed, otherwise default to false
@@ -548,6 +554,37 @@ onMounted(async () => {
 									>
 									</N8nOption>
 								</N8nSelect>
+							</div>
+
+							<div :class="$style.formGroup">
+								<label :class="$style.label">
+									{{ i18n.baseText('credentialResolverEdit.oidcSeedSource.label') }}
+								</label>
+								<N8nSelect
+									v-model="oidcSeedSource"
+									:placeholder="i18n.baseText('credentialResolverEdit.oidcSeedSource.placeholder')"
+									data-test-id="credential-resolver-oidc-seed-source-select"
+									@update:model-value="
+										() => {
+											hasUnsavedChanges = true;
+											errorMessage = '';
+										}
+									"
+								>
+									<N8nOption
+										:label="i18n.baseText('credentialResolverEdit.oidcSeedSource.none')"
+										:value="OIDC_SEED_SOURCE_NONE"
+									>
+									</N8nOption>
+									<N8nOption
+										:label="i18n.baseText('credentialResolverEdit.oidcSeedSource.oidc')"
+										value="oidc"
+									>
+									</N8nOption>
+								</N8nSelect>
+								<N8nText size="small" color="text-light">
+									{{ i18n.baseText('credentialResolverEdit.oidcSeedSource.help') }}
+								</N8nText>
 							</div>
 
 							<div v-if="resolverProperties.length > 0" :class="$style.configSection">
