@@ -95,6 +95,7 @@ describe('SlackSignatureExtractor', () => {
 			expect(result.contextUpdate?.credentials?.identity).toBe('user_id=U12345&team_id=T67890');
 			expect(result.contextUpdate?.credentials?.metadata?.timestamp).toBe('1700000000');
 			expect(result.contextUpdate?.credentials?.metadata?.signature).toBe('v0=abc123');
+			expect(result.contextUpdate?.identityIsTriggeringUser).toBe(false);
 		});
 
 		it('should mask signature headers in trigger items', async () => {

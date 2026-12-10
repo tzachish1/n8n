@@ -86,6 +86,8 @@ export class SlackSignatureExtractor implements IContextEstablishmentHook {
 						signature,
 					},
 				},
+				// Global hooks run first and may have marked an editor identity.
+				identityIsTriggeringUser: false,
 			},
 		};
 	}

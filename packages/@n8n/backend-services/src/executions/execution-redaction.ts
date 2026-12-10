@@ -42,7 +42,7 @@ export type RedactableExecution = {
 	workflowId: string;
 	data: Pick<
 		IRunExecutionData,
-		'resultData' | 'executionData' | 'redactionInfo' | 'pushRef' | 'pushRefUserId'
+		'resultData' | 'executionData' | 'redactionInfo' | 'pushRef' | 'pushRefUserId' | 'manualData'
 	>;
 	workflowData: Pick<IWorkflowBase, 'settings' | 'nodes'>;
 	/** Highlighted data. Redaction clears it together with the run data. */

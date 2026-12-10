@@ -609,6 +609,26 @@ function hookFunctionsFinalizeExecutionStatus(hooks: ExecutionLifecycleHooks) {
 	});
 }
 
+/**
+ * Records the triggering user in `manualData` for manual runs whose run data was built
+ * without it (editor runs in this process). Must be added before the save hook: redaction
+ * matches the viewer against it, and restarts resume as that user. A user recorded when
+ * the run started is kept.
+ */
+function hookFunctionsStampManualUser(
+	hooks: ExecutionLifecycleHooks,
+	executionMode: WorkflowExecuteMode,
+	userId?: string,
+) {
+	if (executionMode !== 'manual' || !userId) return;
+
+	hooks.addHandler('workflowExecuteAfter', (fullRunData) => {
+		const { manualData } = fullRunData.data;
+		if (manualData?.userId) return;
+		fullRunData.data.manualData = { ...manualData, userId };
+	});
+}
+
 function hookFunctionsStatistics(
 	hooks: ExecutionLifecycleHooks,
 	source?: IWorkflowExecutionDataProcess['source'],
@@ -1262,6 +1282,7 @@ export function getLifecycleHooksForRegularMain(
 	);
 	hookFunctionsNodeEvents(hooks, projectId);
 	hookFunctionsFinalizeExecutionStatus(hooks);
+	hookFunctionsStampManualUser(hooks, executionMode, userId);
 	hookFunctionsSave(hooks, optionalParameters);
 	hookFunctionsPush(hooks, optionalParameters, source);
 	hookFunctionsSaveProgress(hooks, optionalParameters);

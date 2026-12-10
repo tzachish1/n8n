@@ -152,6 +152,8 @@ export class HttpHeaderExtractor implements IContextEstablishmentHook {
 									identity: match[1],
 									metadata: { source: 'http-header', headerName: normalizedHeaderName },
 								},
+								// Global hooks run first and may have marked an editor identity.
+								identityIsTriggeringUser: false,
 							},
 						};
 					} else {

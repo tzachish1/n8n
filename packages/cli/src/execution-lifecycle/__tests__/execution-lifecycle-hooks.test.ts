@@ -973,11 +973,67 @@ describe('Execution Lifecycle Hooks', () => {
 			expect(handlers.nodeExecuteBefore).toHaveLength(2);
 			expect(handlers.nodeExecuteAfter).toHaveLength(2);
 			expect(handlers.workflowExecuteBefore).toHaveLength(3);
-			expect(handlers.workflowExecuteAfter).toHaveLength(6);
+			expect(handlers.workflowExecuteAfter).toHaveLength(7);
 			expect(handlers.workflowExecuteResume).toHaveLength(1);
 			expect(handlers.nodeFetchedData).toHaveLength(1);
 			expect(handlers.sendResponse).toHaveLength(0);
 			expect(handlers.sendChunk).toHaveLength(0);
+		});
+
+		describe('manual user stamping', () => {
+			const runWith = (manualData?: IRun['data']['manualData']) => ({
+				...successfulRun,
+				data: createRunExecutionData({ resultData: { runData: {} }, manualData }),
+			});
+
+			it('records the triggering user on a manual run before it is saved', async () => {
+				const run = runWith();
+
+				await lifecycleHooks.runHook('workflowExecuteAfter', [run, {}]);
+
+				expect(run.data.manualData?.userId).toBe(userId);
+				expect(executionPersistence.saveExecutionOutcome).toHaveBeenCalledWith(
+					executionId,
+					expect.objectContaining({
+						data: expect.objectContaining({ manualData: expect.objectContaining({ userId }) }),
+					}),
+					expect.anything(),
+				);
+			});
+
+			it('keeps the other manualData fields', async () => {
+				const run = runWith({ dirtyNodeNames: [nodeName] });
+
+				await lifecycleHooks.runHook('workflowExecuteAfter', [run, {}]);
+
+				expect(run.data.manualData).toEqual({ dirtyNodeNames: [nodeName], userId });
+			});
+
+			it('keeps a user recorded when the run started', async () => {
+				const run = runWith({ userId: 'starting-user-id' });
+
+				await lifecycleHooks.runHook('workflowExecuteAfter', [run, {}]);
+
+				expect(run.data.manualData?.userId).toBe('starting-user-id');
+			});
+
+			it('does not record a user on non-manual runs', async () => {
+				lifecycleHooks = createHooks('trigger');
+				const run = runWith();
+
+				await lifecycleHooks.runHook('workflowExecuteAfter', [run, {}]);
+
+				expect(run.data.manualData).toBeUndefined();
+			});
+
+			it('does not register when the run has no user', () => {
+				const hooks = getLifecycleHooksForRegularMain(
+					{ executionMode: 'manual', workflowData, pushRef, retryOf },
+					executionId,
+				);
+
+				expect(hooks.handlers.workflowExecuteAfter).toHaveLength(6);
+			});
 		});
 
 		describe('nodeExecuteBefore', () => {
