@@ -36,10 +36,23 @@ import { SYSTEM_RESOLVER_ID, SYSTEM_RESOLVER_TYPE } from '../constants';
 import { DynamicCredentialResolverRepository } from '../database/repositories/credential-resolver.repository';
 import { DynamicCredentialsConfig } from '../dynamic-credentials.config';
 import { CredentialResolutionError } from '../errors/credential-resolution.error';
+import { CredentialResolverFallbackAvailableError } from '../errors/credential-resolver-fallback-available.error';
 import { CredentialResolverNotConfiguredError } from '../errors/credential-resolver-not-configured.error';
 import { CredentialResolverNotFoundError } from '../errors/credential-resolver-not-found.error';
 import { MissingExecutionContextError } from '../errors/missing-execution-context.error';
 import { N8nIdentityNotSupportedError } from '../errors/n8n-identity-not-supported.error';
+
+/** Bounds staleness on processes that don't see a resolver update or delete directly. */
+const RESOLVER_ENTITY_CACHE_TTL_MS = 60_000;
+
+type CachedResolverEntity = {
+	id: string;
+	type: string;
+	encryptedConfig: string;
+	/** Decrypted on first use so decryption failures surface through resolution error handling. */
+	parsedConfig?: Record<string, unknown>;
+	expiresAt: number;
+};
 
 /**
  * Service for resolving credentials dynamically via configured resolvers.
@@ -49,6 +62,14 @@ import { N8nIdentityNotSupportedError } from '../errors/n8n-identity-not-support
 export class DynamicCredentialService implements ICredentialResolutionProvider {
 	/** Optional seam registered by the SSO OIDC module; unset keeps upstream miss behaviour. */
 	private lazySeedProvider?: ILazySeedProvider;
+
+	/** Process-local on purpose: decrypted resolver config must not reach a shared cache backend. */
+	private readonly resolverEntityCache = new Map<string, CachedResolverEntity>();
+
+	private readonly credentialContextMemo = new WeakMap<
+		IExecutionContext,
+		{ encrypted: string; context: ICredentialContext }
+	>();
 
 	constructor(
 		private readonly dynamicCredentialConfig: DynamicCredentialsConfig,
@@ -63,6 +84,40 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 
 	setLazySeedProvider(provider: ILazySeedProvider | undefined) {
 		this.lazySeedProvider = provider;
+	}
+
+	/** Drops the cached resolver so the next resolution reads the current row. */
+	invalidateResolverEntityCache(resolverId: string) {
+		this.resolverEntityCache.delete(resolverId);
+	}
+
+	private async loadResolverEntity(resolverId: string): Promise<CachedResolverEntity | undefined> {
+		const cached = this.resolverEntityCache.get(resolverId);
+		if (cached && cached.expiresAt > Date.now()) {
+			return cached;
+		}
+
+		const entity = await this.resolverRepository.findOneBy({ id: resolverId });
+		if (!entity) {
+			this.resolverEntityCache.delete(resolverId);
+			return undefined;
+		}
+
+		const loaded: CachedResolverEntity = {
+			id: entity.id,
+			type: entity.type,
+			encryptedConfig: entity.config,
+			expiresAt: Date.now() + RESOLVER_ENTITY_CACHE_TTL_MS,
+		};
+		this.resolverEntityCache.set(resolverId, loaded);
+		return loaded;
+	}
+
+	private async parseResolverConfig(resolverEntity: CachedResolverEntity) {
+		resolverEntity.parsedConfig ??= jsonParse<Record<string, unknown>>(
+			await this.cipher.decryptV2(resolverEntity.encryptedConfig),
+		);
+		return resolverEntity.parsedConfig;
 	}
 
 	/**
@@ -97,10 +152,7 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 			return this.handleResolverNotConfigured(credentialsResolveMetadata);
 		}
 
-		// Load resolver configuration
-		const resolverEntity = await this.resolverRepository.findOneBy({
-			id: resolverId,
-		});
+		const resolverEntity = await this.loadResolverEntity(resolverId);
 
 		if (!resolverEntity) {
 			return this.handleResolverNotFound(credentialsResolveMetadata, resolverId);
@@ -141,11 +193,10 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 
 			const sharedFields = extractSharedFields(credentialType.type);
 
-			// Decrypt and parse resolver configuration
-			const decryptedConfig = await this.cipher.decryptV2(resolverEntity.config);
-			const parsedConfig = jsonParse<Record<string, unknown>>(decryptedConfig);
+			const parsedConfig = await this.parseResolverConfig(resolverEntity);
 
-			// Resolve expressions in resolver configuration using global data only
+			// Resolve expressions in resolver configuration using global data only. Not cached,
+			// since expressions may read values that change at runtime.
 			const resolverConfig = await this.expressionService.resolve(parsedConfig);
 
 			const handle = {
@@ -256,7 +307,9 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 	/**
 	 * Calls `getSecret`, and on `CredentialResolverDataNotFoundError` lets the registered
 	 * lazy-seed provider seed once before retrying exactly once. Every other path
-	 * rethrows the original miss, so a misbehaving provider cannot loop the resolver.
+	 * rethrows the miss, so a misbehaving provider cannot loop the resolver. A miss
+	 * that carries a fallback credential loads it only after the seed attempt, so a
+	 * caller who can be seeded gets their own credential.
 	 */
 	private async invokeResolverWithLazySeed(
 		resolver: ICredentialResolver,
@@ -273,55 +326,82 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 				executionId,
 			);
 
+		let miss: CredentialResolverDataNotFoundError;
 		try {
 			return await invoke();
 		} catch (error) {
 			if (!(error instanceof CredentialResolverDataNotFoundError)) throw error;
+			miss = error;
+		}
 
-			const provider = this.lazySeedProvider;
-			if (!provider) throw error;
-
-			const request = {
-				context: credentialContext,
-				credentialsResolveMetadata,
-				resolverId: handle.resolverId,
-			};
-			if (!provider.isEnabled() || !provider.isCandidate(request)) throw error;
-
-			let seedResult;
-			try {
-				seedResult = await provider.tryLazySeed(request);
-			} catch (seedError) {
-				this.logger.warn('Lazy-seed provider threw; surfacing original resolver miss', {
-					credentialId: credentialsResolveMetadata.id,
-					resolverId: handle.resolverId,
-					error: seedError instanceof Error ? seedError.message : String(seedError),
-				});
-				throw error;
-			}
-
-			if (!seedResult.seeded) throw error;
-
+		if (await this.tryLazySeed(credentialsResolveMetadata, credentialContext, handle)) {
 			this.logger.debug('Lazy-seed succeeded; retrying resolver once', {
 				credentialId: credentialsResolveMetadata.id,
 				resolverId: handle.resolverId,
 			});
-			return await invoke();
+			try {
+				return await invoke();
+			} catch (retryError) {
+				if (!(retryError instanceof CredentialResolverDataNotFoundError)) throw retryError;
+				miss = retryError;
+			}
+		}
+
+		if (miss instanceof CredentialResolverFallbackAvailableError) return await miss.loadFallback();
+		throw miss;
+	}
+
+	/**
+	 * Lets the registered lazy-seed provider seed the caller's entry once.
+	 * @returns Whether the provider seeded an entry. A provider that throws did not.
+	 */
+	private async tryLazySeed(
+		credentialsResolveMetadata: CredentialResolveMetadata,
+		credentialContext: ICredentialContext,
+		handle: CredentialResolverHandle,
+	): Promise<boolean> {
+		const provider = this.lazySeedProvider;
+		if (!provider) return false;
+
+		const request = {
+			context: credentialContext,
+			credentialsResolveMetadata,
+			resolverId: handle.resolverId,
+		};
+		if (!provider.isEnabled() || !provider.isCandidate(request)) return false;
+
+		try {
+			const { seeded } = await provider.tryLazySeed(request);
+			return seeded;
+		} catch (seedError) {
+			this.logger.warn('Lazy-seed provider threw; surfacing original resolver miss', {
+				credentialId: credentialsResolveMetadata.id,
+				resolverId: handle.resolverId,
+				error: seedError instanceof Error ? seedError.message : String(seedError),
+			});
+			return false;
 		}
 	}
 
 	/**
-	 * Builds credential context from execution context by decrypting the credentials field
+	 * Builds credential context from execution context by decrypting the credentials field.
+	 * Memoized per execution so a run touching many credentials decrypts its identity once.
 	 */
 	private async buildCredentialContext(executionContext: IExecutionContext | undefined) {
 		if (!executionContext?.credentials) {
 			return undefined;
 		}
 
+		const encrypted = executionContext.credentials;
+		const memoized = this.credentialContextMemo.get(executionContext);
+		if (memoized?.encrypted === encrypted) {
+			return memoized.context;
+		}
+
 		try {
-			// Decrypt credential context from execution context
-			const decrypted = await this.cipher.decryptV2(executionContext.credentials);
-			return toCredentialContext(decrypted);
+			const context = toCredentialContext(await this.cipher.decryptV2(encrypted));
+			this.credentialContextMemo.set(executionContext, { encrypted, context });
+			return context;
 		} catch (error) {
 			this.logger.error('Failed to decrypt credential context from execution context', {
 				error: error instanceof Error ? error.message : String(error),

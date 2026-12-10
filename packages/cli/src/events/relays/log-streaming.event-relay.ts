@@ -163,6 +163,7 @@ export class LogStreamingEventRelay extends EventRelay {
 			'oidc-graph-token-lazy-seeded': (event) => this.oidcGraphTokenLazySeeded(event),
 			'oidc-graph-token-lazy-seed-failed': (event) => this.oidcGraphTokenLazySeedFailed(event),
 			'oidc-graph-token-lazy-seed-skipped': (event) => this.oidcGraphTokenLazySeedSkipped(event),
+			'dynamic-credential-fallback-used': (event) => this.dynamicCredentialFallbackUsed(event),
 			'sso-settings-updated': (event) => this.ssoSettingsUpdated(event),
 			'user-invite-email-click': (event) => this.userInviteEmailClick(event),
 			'user-password-reset-email-click': (event) => this.userPasswordResetEmailClick(event),
@@ -912,6 +913,13 @@ export class LogStreamingEventRelay extends EventRelay {
 	) {
 		void this.eventBus.sendAuditEvent({
 			eventName: 'n8n.audit.user.graph-token.lazy-seed-skipped',
+			payload: event,
+		});
+	}
+
+	private dynamicCredentialFallbackUsed(event: RelayEventMap['dynamic-credential-fallback-used']) {
+		void this.eventBus.sendAuditEvent({
+			eventName: 'n8n.audit.dynamic-credential.fallback-used',
 			payload: event,
 		});
 	}

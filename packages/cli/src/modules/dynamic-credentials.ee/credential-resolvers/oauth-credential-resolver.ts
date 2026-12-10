@@ -1,4 +1,6 @@
 import { Logger } from '@n8n/backend-common';
+import { EventService } from '@n8n/backend-services';
+import { CredentialsRepository, SharedCredentialsRepository } from '@n8n/db';
 import {
 	CredentialResolver,
 	CredentialResolverConfiguration,
@@ -25,6 +27,7 @@ import {
 	OAuth2UserInfoOptionsSchema,
 } from './identifiers/oauth2-userinfo-identifier';
 import { DynamicCredentialEntryStorage } from './storage/dynamic-credential-entry-storage';
+import { CredentialResolverFallbackAvailableError } from '../errors/credential-resolver-fallback-available.error';
 
 const OAuthCredentialResolverOptionsSchema = z.discriminatedUnion('validation', [
 	OAuth2IntrospectionOptionsSchema,
@@ -49,6 +52,9 @@ export class OAuthCredentialResolver implements ICredentialResolver {
 		private readonly oAuth2JwtClaimIdentifier: OAuth2JwtClaimIdentifier,
 		private readonly storage: DynamicCredentialEntryStorage,
 		private readonly cipher: Cipher,
+		private readonly credentialsRepository: CredentialsRepository,
+		private readonly eventService: EventService,
+		private readonly sharedCredentialsRepository: SharedCredentialsRepository,
 	) {}
 
 	metadata = {
@@ -137,12 +143,27 @@ export class OAuthCredentialResolver implements ICredentialResolver {
 				default: 'sub',
 				description: 'Token claim to use as subject identifier',
 			},
+			{
+				displayName: 'Fallback Credential ID',
+				name: 'fallbackCredentialId',
+				type: 'string' as const,
+				default: '',
+				placeholder: 'ID of a static credential of the same type',
+				description:
+					'Static credential (for example a shared service account) used when the caller has no stored per-user credential or presents no valid token, such as machine webhooks or anonymous chats. Leave empty for strict per-user resolution.',
+			},
 		],
 	};
 
 	/**
-	 * Retrieves stored credential data for the given identity.
-	 * @throws {CredentialResolverDataNotFoundError} When no data exists for the key
+	 * Retrieves stored credential data for the given identity. When the identity cannot
+	 * be resolved, the configured static credential is used instead. When a resolved
+	 * identity has no entry, the miss carries the fallback, so the caller can first try
+	 * to seed the caller's own entry.
+	 * @throws {CredentialResolverFallbackAvailableError} When a resolved identity has no
+	 * data and a fallback is configured
+	 * @throws {CredentialResolverDataNotFoundError} When no data exists for the key and
+	 * no fallback is configured
 	 */
 	async getSecret(
 		credentialId: string,
@@ -150,26 +171,135 @@ export class OAuthCredentialResolver implements ICredentialResolver {
 		handle: CredentialResolverHandle,
 	): Promise<ICredentialDataDecryptedObject> {
 		const parsedOptions = await this.parseOptions(handle.configuration);
-		const key = await this.resolveIdentifier(context, parsedOptions);
+		const { fallbackCredentialId } = parsedOptions;
+
+		let subject: string;
+		try {
+			subject = await this.resolveIdentifier(context, parsedOptions);
+		} catch (identifierError) {
+			if (!fallbackCredentialId) throw identifierError;
+			try {
+				return await this.loadFallback(credentialId, handle.resolverId, fallbackCredentialId, {
+					identifierError,
+				});
+			} catch (fallbackError) {
+				// A miss would start a lazy seed for a token that did not validate.
+				if (fallbackError instanceof CredentialResolverDataNotFoundError) throw identifierError;
+				throw fallbackError;
+			}
+		}
 
 		const data = await this.storage.getCredentialData(
 			credentialId,
-			key,
+			subject,
 			handle.resolverId,
 			parsedOptions,
 		);
 
-		if (!data) {
+		if (data) {
+			const plaintext = await this.cipher.decryptV2(data);
+			try {
+				return jsonParse<ICredentialDataDecryptedObject>(plaintext);
+			} catch (error) {
+				this.logger.error('Failed to parse decrypted credential data', { error });
+				if (!fallbackCredentialId) throw new CredentialResolverDataNotFoundError();
+			}
+		}
+
+		if (!fallbackCredentialId) {
 			throw new CredentialResolverDataNotFoundError();
 		}
-		const plaintext = await this.cipher.decryptV2(data);
+
+		throw new CredentialResolverFallbackAvailableError(
+			async () =>
+				await this.loadFallback(credentialId, handle.resolverId, fallbackCredentialId, {
+					subject,
+				}),
+		);
+	}
+
+	/**
+	 * Returns the decrypted data of the fallback credential and audits its use.
+	 * The fallback must have the type of the requested credential. It must also be
+	 * global, or be shared with the project that owns the requested credential.
+	 * A fallback that does not meet these conditions surfaces as a regular miss.
+	 */
+	private async loadFallback(
+		credentialId: string,
+		resolverId: string,
+		fallbackCredentialId: string,
+		cause: { subject?: string; identifierError?: unknown },
+	): Promise<ICredentialDataDecryptedObject> {
+		const logContext = {
+			credentialId,
+			resolverId,
+			fallbackCredentialId,
+			identifierError:
+				cause.identifierError instanceof Error ? cause.identifierError.message : undefined,
+		};
+
+		const [requested, fallback] = await Promise.all([
+			this.credentialsRepository.findOneBy({ id: credentialId }),
+			this.credentialsRepository.findOneBy({ id: fallbackCredentialId }),
+		]);
+		if (!requested || !fallback?.data) {
+			this.logger.error('OAuth resolver fallback credential not found or empty', logContext);
+			throw new CredentialResolverDataNotFoundError();
+		}
+		if (fallback.type !== requested.type) {
+			this.logger.error('OAuth resolver fallback credential has a different type', logContext);
+			throw new CredentialResolverDataNotFoundError();
+		}
+		if (!fallback.isGlobal && !(await this.isSharedWithOwningProject(fallback.id, requested.id))) {
+			this.logger.error(
+				'OAuth resolver fallback credential is not available to the project of the credential',
+				logContext,
+			);
+			throw new CredentialResolverDataNotFoundError();
+		}
+
+		let secret: ICredentialDataDecryptedObject;
 		try {
-			const secret = jsonParse<ICredentialDataDecryptedObject>(plaintext);
-			return secret;
+			secret = jsonParse<ICredentialDataDecryptedObject>(
+				await this.cipher.decryptV2(fallback.data),
+			);
 		} catch (error) {
-			this.logger.error('Failed to parse decrypted credential data', { error });
+			this.logger.error('Failed to decrypt or parse fallback credential data', {
+				...logContext,
+				error: error instanceof Error ? error.message : String(error),
+			});
 			throw new CredentialResolverDataNotFoundError();
 		}
+
+		this.eventService.emit('dynamic-credential-fallback-used', {
+			credentialId,
+			resolverId,
+			fallbackCredentialId,
+			subject: cause.subject,
+		});
+		this.logger.debug('OAuth resolver returned fallback credential data', {
+			credentialId,
+			resolverId,
+			fallbackCredentialId,
+			hasSubject: cause.subject !== undefined,
+		});
+
+		return secret;
+	}
+
+	/** Whether the project that owns `credentialId` has access to `fallbackCredentialId`. */
+	private async isSharedWithOwningProject(
+		fallbackCredentialId: string,
+		credentialId: string,
+	): Promise<boolean> {
+		const project =
+			await this.sharedCredentialsRepository.findCredentialOwningProject(credentialId);
+		if (!project) return false;
+		const accessible = await this.sharedCredentialsRepository.getFilteredAccessibleCredentials(
+			[project.id],
+			[fallbackCredentialId],
+		);
+		return accessible.includes(fallbackCredentialId);
 	}
 
 	/** Stores credential data for the given identity */

@@ -518,6 +518,15 @@ export type RelayEventMap = ModuleEventMap & {
 		reason: LazySeedSkipReason;
 	};
 
+	/** The OAuth resolver served its static fallback credential instead of per-user data. */
+	'dynamic-credential-fallback-used': {
+		credentialId: string;
+		resolverId: string;
+		fallbackCredentialId: string;
+		/** Absent when the caller's identity could not be resolved. */
+		subject?: string;
+	};
+
 	'user-changed-role': {
 		userId: string;
 		targetUserId: string;

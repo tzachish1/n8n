@@ -86,6 +86,7 @@ export const eventNamesAudit = [
 	'n8n.audit.user.graph-token.lazy-seeded',
 	'n8n.audit.user.graph-token.lazy-seed-failed',
 	'n8n.audit.user.graph-token.lazy-seed-skipped',
+	'n8n.audit.dynamic-credential.fallback-used',
 	'n8n.audit.user.signedup',
 	'n8n.audit.user.updated',
 	'n8n.audit.user.deleted',

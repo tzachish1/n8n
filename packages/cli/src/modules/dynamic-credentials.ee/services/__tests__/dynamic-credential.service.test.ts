@@ -25,6 +25,7 @@ import type { DynamicCredentialResolver } from '../../database/entities/credenti
 import type { DynamicCredentialResolverRepository } from '../../database/repositories/credential-resolver.repository';
 import type { DynamicCredentialsConfig } from '../../dynamic-credentials.config';
 import { CredentialResolutionError } from '../../errors/credential-resolution.error';
+import { CredentialResolverFallbackAvailableError } from '../../errors/credential-resolver-fallback-available.error';
 import { N8nIdentityNotSupportedError } from '../../errors/n8n-identity-not-supported.error';
 import { CredentialResolverNotConfiguredError } from '../../errors/credential-resolver-not-configured.error';
 import { CredentialResolverNotFoundError } from '../../errors/credential-resolver-not-found.error';
@@ -1341,6 +1342,284 @@ describe('DynamicCredentialService', () => {
 						resolverId: 'resolver-456',
 					}),
 				);
+			});
+
+			describe('with a fallback credential', () => {
+				const fallbackPayload = { token: 'fallback-token' };
+
+				it('seeds the caller before the fallback on a per-user miss', async () => {
+					const dynamicPayload = { token: 'dynamic-from-retry' };
+					const loadFallback = vi.fn().mockResolvedValue(fallbackPayload);
+					const resolver = createMockResolver();
+					resolver.getSecret
+						.mockRejectedValueOnce(new CredentialResolverFallbackAvailableError(loadFallback))
+						.mockResolvedValueOnce(dynamicPayload);
+					arrangeResolverMiss(resolver);
+
+					const provider = createProvider();
+					service.setLazySeedProvider(provider);
+
+					const result = await service.resolveIfNeeded(
+						credentialsEntity,
+						staticData,
+						executionContext,
+						undefined,
+					);
+
+					expect(result.data).toMatchObject(dynamicPayload);
+					expect(provider.tryLazySeed).toHaveBeenCalledTimes(1);
+					expect(resolver.getSecret).toHaveBeenCalledTimes(2);
+					expect(loadFallback).not.toHaveBeenCalled();
+				});
+
+				it('loads the fallback after a seed attempt that does not seed', async () => {
+					const loadFallback = vi.fn().mockResolvedValue(fallbackPayload);
+					const resolver = createMockResolver();
+					resolver.getSecret.mockRejectedValue(
+						new CredentialResolverFallbackAvailableError(loadFallback),
+					);
+					arrangeResolverMiss(resolver);
+
+					const provider = createProvider({
+						tryLazySeed: vi.fn().mockResolvedValue({ seeded: false, reason: 'lazy_seed_disabled' }),
+					});
+					service.setLazySeedProvider(provider);
+
+					const result = await service.resolveIfNeeded(
+						credentialsEntity,
+						staticData,
+						executionContext,
+						undefined,
+					);
+
+					expect(result.isDynamic).toBe(true);
+					expect(result.data).toMatchObject(fallbackPayload);
+					expect(resolver.getSecret).toHaveBeenCalledTimes(1);
+					expect(provider.tryLazySeed.mock.invocationCallOrder[0]).toBeLessThan(
+						loadFallback.mock.invocationCallOrder[0],
+					);
+				});
+
+				it('loads the fallback when the retry after a seed still misses', async () => {
+					const loadFallback = vi.fn().mockResolvedValue(fallbackPayload);
+					const resolver = createMockResolver();
+					resolver.getSecret.mockRejectedValue(
+						new CredentialResolverFallbackAvailableError(loadFallback),
+					);
+					arrangeResolverMiss(resolver);
+
+					const provider = createProvider();
+					service.setLazySeedProvider(provider);
+
+					const result = await service.resolveIfNeeded(
+						credentialsEntity,
+						staticData,
+						executionContext,
+						undefined,
+					);
+
+					expect(result.data).toMatchObject(fallbackPayload);
+					expect(resolver.getSecret).toHaveBeenCalledTimes(2);
+					expect(loadFallback).toHaveBeenCalledTimes(1);
+				});
+
+				it('loads the fallback without a lazy-seed provider', async () => {
+					const loadFallback = vi.fn().mockResolvedValue(fallbackPayload);
+					const resolver = createMockResolver();
+					resolver.getSecret.mockRejectedValue(
+						new CredentialResolverFallbackAvailableError(loadFallback),
+					);
+					arrangeResolverMiss(resolver);
+
+					const result = await service.resolveIfNeeded(
+						credentialsEntity,
+						staticData,
+						executionContext,
+						undefined,
+					);
+
+					expect(result.data).toMatchObject(fallbackPayload);
+				});
+
+				it('does not seed when the resolver rejects the identity', async () => {
+					const resolver = createMockResolver();
+					resolver.getSecret.mockRejectedValue(
+						new IdentifierValidationError('Token is not active'),
+					);
+					arrangeResolverMiss(resolver);
+
+					const provider = createProvider();
+					service.setLazySeedProvider(provider);
+
+					await expect(
+						service.resolveIfNeeded(credentialsEntity, staticData, executionContext, undefined),
+					).rejects.toThrow(CredentialResolutionError);
+
+					expect(provider.isEnabled).not.toHaveBeenCalled();
+					expect(provider.tryLazySeed).not.toHaveBeenCalled();
+				});
+			});
+		});
+
+		describe('resolver entity cache', () => {
+			const credentialsEntity = createMockCredentialsMetadata();
+			const decryptedCredentialContext = JSON.stringify(createMockCredentialContext());
+			let resolver: Mocked<ICredentialResolver>;
+
+			const resolve = async () =>
+				await service.resolveIfNeeded(
+					credentialsEntity,
+					staticData,
+					createMockExecutionContext('encrypted-credentials'),
+				);
+
+			const configDecryptions = () =>
+				mockCipher.decryptV2.mock.calls.filter(([value]) => value !== 'encrypted-credentials');
+
+			beforeEach(() => {
+				resolver = createMockResolver();
+				mockResolverRegistry.getResolverByTypename.mockReturnValue(resolver);
+				mockResolverRepository.findOneBy.mockResolvedValue(createMockResolverEntity());
+				mockCipher.decryptV2.mockImplementation(async (value: string) =>
+					value === 'encrypted-credentials' ? decryptedCredentialContext : '{"prefix":"v1"}',
+				);
+			});
+
+			afterEach(() => {
+				vi.useRealTimers();
+			});
+
+			it('reuses the resolver row and decrypted config across executions', async () => {
+				await resolve();
+				await resolve();
+
+				expect(mockResolverRepository.findOneBy).toHaveBeenCalledTimes(1);
+				expect(configDecryptions()).toHaveLength(1);
+				expect(resolver.getSecret).toHaveBeenCalledTimes(2);
+			});
+
+			it('re-reads the resolver after invalidateResolverEntityCache', async () => {
+				await resolve();
+
+				mockResolverRepository.findOneBy.mockResolvedValue(
+					createMockResolverEntity({ config: 'encrypted-config-v2' }),
+				);
+				mockCipher.decryptV2.mockImplementation(async (value: string) =>
+					value === 'encrypted-credentials' ? decryptedCredentialContext : '{"prefix":"v2"}',
+				);
+				service.invalidateResolverEntityCache('resolver-456');
+				await resolve();
+
+				expect(mockResolverRepository.findOneBy).toHaveBeenCalledTimes(2);
+				expect(resolver.getSecret).toHaveBeenLastCalledWith(
+					'cred-123',
+					expect.anything(),
+					expect.objectContaining({ configuration: { prefix: 'v2' } }),
+					undefined,
+				);
+			});
+
+			it('re-reads the resolver once the TTL has expired', async () => {
+				vi.useFakeTimers();
+				await resolve();
+
+				vi.advanceTimersByTime(59_000);
+				await resolve();
+				expect(mockResolverRepository.findOneBy).toHaveBeenCalledTimes(1);
+
+				vi.advanceTimersByTime(2_000);
+				await resolve();
+				expect(mockResolverRepository.findOneBy).toHaveBeenCalledTimes(2);
+			});
+
+			it('does not cache a missing resolver', async () => {
+				mockResolverRepository.findOneBy.mockResolvedValueOnce(null);
+
+				await expect(resolve()).rejects.toThrow(CredentialResolverNotFoundError);
+				await expect(resolve()).resolves.toMatchObject({ isDynamic: true });
+
+				expect(mockResolverRepository.findOneBy).toHaveBeenCalledTimes(2);
+			});
+
+			it('retries decryption after a resolver config fails to decrypt', async () => {
+				mockCipher.decryptV2.mockImplementation(async (value: string) => {
+					if (value === 'encrypted-credentials') return decryptedCredentialContext;
+					throw new Error('bad config');
+				});
+				await expect(resolve()).rejects.toThrow();
+
+				mockCipher.decryptV2.mockImplementation(async (value: string) =>
+					value === 'encrypted-credentials' ? decryptedCredentialContext : '{"prefix":"v1"}',
+				);
+				await expect(resolve()).resolves.toMatchObject({ isDynamic: true });
+
+				expect(mockResolverRepository.findOneBy).toHaveBeenCalledTimes(1);
+				expect(configDecryptions()).toHaveLength(2);
+			});
+		});
+
+		describe('execution identity memoization', () => {
+			const credentialsEntity = createMockCredentialsMetadata();
+			const decryptedCredentialContext = JSON.stringify(createMockCredentialContext());
+
+			const identityDecryptions = (encrypted: string) =>
+				mockCipher.decryptV2.mock.calls.filter(([value]) => value === encrypted);
+
+			beforeEach(() => {
+				mockResolverRegistry.getResolverByTypename.mockReturnValue(createMockResolver());
+				mockResolverRepository.findOneBy.mockResolvedValue(createMockResolverEntity());
+				mockCipher.decryptV2.mockImplementation(async (value: string) =>
+					value.startsWith('encrypted-credentials') ? decryptedCredentialContext : '{}',
+				);
+			});
+
+			it('decrypts the identity once per execution context', async () => {
+				const executionContext = createMockExecutionContext('encrypted-credentials');
+
+				await service.resolveIfNeeded(credentialsEntity, staticData, executionContext);
+				await service.resolveIfNeeded(credentialsEntity, staticData, executionContext);
+
+				expect(identityDecryptions('encrypted-credentials')).toHaveLength(1);
+			});
+
+			it('does not share the identity between execution contexts', async () => {
+				await service.resolveIfNeeded(
+					credentialsEntity,
+					staticData,
+					createMockExecutionContext('encrypted-credentials'),
+				);
+				await service.resolveIfNeeded(
+					credentialsEntity,
+					staticData,
+					createMockExecutionContext('encrypted-credentials'),
+				);
+
+				expect(identityDecryptions('encrypted-credentials')).toHaveLength(2);
+			});
+
+			it('decrypts again when the execution context carries a different identity', async () => {
+				const executionContext = createMockExecutionContext('encrypted-credentials');
+
+				await service.resolveIfNeeded(credentialsEntity, staticData, executionContext);
+				executionContext.credentials = 'encrypted-credentials-2';
+				await service.resolveIfNeeded(credentialsEntity, staticData, executionContext);
+
+				expect(identityDecryptions('encrypted-credentials')).toHaveLength(1);
+				expect(identityDecryptions('encrypted-credentials-2')).toHaveLength(1);
+			});
+
+			it('does not memoize a failed identity decryption', async () => {
+				const executionContext = createMockExecutionContext('encrypted-credentials');
+				mockCipher.decryptV2.mockRejectedValueOnce(new Error('bad identity'));
+
+				await expect(
+					service.resolveIfNeeded(credentialsEntity, staticData, executionContext),
+				).rejects.toThrow(MissingExecutionContextError);
+				await expect(
+					service.resolveIfNeeded(credentialsEntity, staticData, executionContext),
+				).resolves.toMatchObject({ isDynamic: true });
+
+				expect(identityDecryptions('encrypted-credentials')).toHaveLength(2);
 			});
 		});
 

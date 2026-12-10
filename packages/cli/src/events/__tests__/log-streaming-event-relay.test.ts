@@ -2584,6 +2584,21 @@ describe('LogStreamingEventRelay', () => {
 				payload: event,
 			});
 		});
+
+		it('should log on `dynamic-credential-fallback-used` event', () => {
+			const event: RelayEventMap['dynamic-credential-fallback-used'] = {
+				credentialId: 'cred-104',
+				resolverId: 'resolver-f',
+				fallbackCredentialId: 'cred-shared',
+			};
+
+			eventService.emit('dynamic-credential-fallback-used', event);
+
+			expect(eventBus.sendAuditEvent).toHaveBeenCalledWith({
+				eventName: 'n8n.audit.dynamic-credential.fallback-used',
+				payload: event,
+			});
+		});
 	});
 
 	describe('community package events', () => {
