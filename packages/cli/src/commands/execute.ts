@@ -96,6 +96,7 @@ export class Execute extends BaseCommand<z.infer<typeof flagsSchema>> {
 			triggerToStartFrom: { name: startingNode.name },
 			workflowData,
 			userId: user.id,
+			...(projectId ? { projectId, projectName } : {}),
 		};
 
 		const workflowRunner = Container.get(WorkflowRunner);

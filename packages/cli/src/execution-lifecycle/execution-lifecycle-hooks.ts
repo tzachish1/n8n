@@ -260,10 +260,10 @@ function hookFunctionsMemoryGuard(hooks: ExecutionLifecycleHooks) {
 	});
 }
 
-function hookFunctionsNodeEvents(hooks: ExecutionLifecycleHooks) {
+function hookFunctionsNodeEvents(hooks: ExecutionLifecycleHooks, projectId?: string) {
 	const eventService = Container.get(EventService);
 	hooks.addHandler('nodeExecuteBefore', function (nodeName) {
-		const { executionId, workflowData: workflow } = this;
+		const { executionId, workflowData: workflow, mode } = this;
 		const node = workflow.nodes.find((n) => n.name === nodeName);
 
 		eventService.emit('node-pre-execute', {
@@ -272,10 +272,12 @@ function hookFunctionsNodeEvents(hooks: ExecutionLifecycleHooks) {
 			nodeId: node?.id,
 			nodeName,
 			nodeType: node?.type,
+			projectId,
+			mode,
 		});
 	});
 	hooks.addHandler('nodeExecuteAfter', function (nodeName) {
-		const { executionId, workflowData: workflow } = this;
+		const { executionId, workflowData: workflow, mode } = this;
 		const node = workflow.nodes.find((n) => n.name === nodeName);
 
 		eventService.emit('node-post-execute', {
@@ -284,6 +286,8 @@ function hookFunctionsNodeEvents(hooks: ExecutionLifecycleHooks) {
 			nodeId: node?.id,
 			nodeName,
 			nodeType: node?.type,
+			projectId,
+			mode,
 		});
 	});
 }
@@ -1016,7 +1020,7 @@ export function getLifecycleHooksForSubExecutions(
 	hookFunctionsMemoryGuard(hooks);
 	// No `parentAgentRun`: only the execution that an agent's workflow tool starts names the agent.
 	hookFunctionsWorkflowEvents(hooks, userId, projectId, projectName, undefined, telemetryMetadata);
-	hookFunctionsNodeEvents(hooks);
+	hookFunctionsNodeEvents(hooks, projectId);
 	hookFunctionsFinalizeExecutionStatus(hooks);
 	hookFunctionsSave(hooks, { saveSettings, parentExecution });
 	hookFunctionsSaveProgress(hooks, { saveSettings });
@@ -1059,7 +1063,7 @@ export function getLifecycleHooksForScalingWorker(
 	data: IWorkflowExecutionDataProcess,
 	executionId: string,
 ): ExecutionLifecycleHooks {
-	const { pushRef, retryOf, executionMode, workflowData, source } = data;
+	const { pushRef, retryOf, executionMode, workflowData, source, projectId } = data;
 	const suppressErrorWorkflow = resolveSuppressErrorWorkflow(data);
 	const hooks = new ExecutionLifecycleHooks(
 		executionMode,
@@ -1076,7 +1080,7 @@ export function getLifecycleHooksForScalingWorker(
 		source,
 		suppressErrorWorkflow,
 	};
-	hookFunctionsNodeEvents(hooks);
+	hookFunctionsNodeEvents(hooks, projectId);
 	hookFunctionsFinalizeExecutionStatus(hooks);
 	hookFunctionsSaveWorker(hooks, optionalParameters);
 	hookFunctionsSaveProgress(hooks, optionalParameters);
@@ -1256,7 +1260,7 @@ export function getLifecycleHooksForRegularMain(
 		data.executionData?.parentAgentRun,
 		data.executionData?.startData?.triggerNodeType,
 	);
-	hookFunctionsNodeEvents(hooks);
+	hookFunctionsNodeEvents(hooks, projectId);
 	hookFunctionsFinalizeExecutionStatus(hooks);
 	hookFunctionsSave(hooks, optionalParameters);
 	hookFunctionsPush(hooks, optionalParameters, source);

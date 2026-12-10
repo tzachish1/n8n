@@ -1834,6 +1834,8 @@ describe('LogStreamingEventRelay', () => {
 				workflow,
 				nodeId: 'node2',
 				nodeType: 'n8n-nodes-base.httpRequest',
+				projectId: 'project-1',
+				mode: 'webhook',
 			};
 
 			eventService.emit('node-pre-execute', event);
@@ -1847,6 +1849,8 @@ describe('LogStreamingEventRelay', () => {
 					workflowName: 'Test Workflow with Nodes',
 					nodeType: 'n8n-nodes-base.httpRequest',
 					nodeId: 'node2',
+					projectId: 'project-1',
+					mode: 'webhook',
 				},
 			});
 		});
@@ -1883,6 +1887,8 @@ describe('LogStreamingEventRelay', () => {
 				workflow,
 				nodeId: 'node2',
 				nodeType: 'n8n-nodes-base.httpResponse',
+				projectId: 'project-1',
+				mode: 'webhook',
 			};
 
 			eventService.emit('node-post-execute', event);
@@ -1896,6 +1902,8 @@ describe('LogStreamingEventRelay', () => {
 					workflowName: 'Test Workflow with Completed Node',
 					nodeType: 'n8n-nodes-base.httpResponse',
 					nodeId: 'node2',
+					projectId: 'project-1',
+					mode: 'webhook',
 				},
 			});
 		});
@@ -2909,6 +2917,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-manual',
 					projectName: 'Manual Project',
 					source: 'user-manual',
+					mode: 'manual',
 				},
 			});
 		});
@@ -2985,6 +2994,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-retry',
 					projectName: 'Retry Project',
 					source: 'user-retry',
+					mode: 'retry',
 				},
 			});
 		});
@@ -3010,6 +3020,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-webhook',
 					projectName: 'Webhook Project',
 					source: 'webhook',
+					mode: 'webhook',
 				},
 			});
 		});
@@ -3035,6 +3046,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-trigger',
 					projectName: 'Trigger Project',
 					source: 'trigger',
+					mode: 'trigger',
 				},
 			});
 		});
@@ -3060,6 +3072,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-error',
 					projectName: 'Error Project',
 					source: 'error',
+					mode: 'error',
 				},
 			});
 		});
@@ -3089,6 +3102,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-cli',
 					projectName: 'CLI Project',
 					source: 'cli',
+					mode: 'cli',
 				},
 			});
 		});
@@ -3118,6 +3132,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-integrated',
 					projectName: 'Integrated Project',
 					source: 'integrated',
+					mode: 'integrated',
 				},
 			});
 		});
@@ -3147,6 +3162,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-evaluation',
 					projectName: 'Evaluation Project',
 					source: 'evaluation',
+					mode: 'internal',
 				},
 			});
 		});
@@ -3176,6 +3192,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-chat',
 					projectName: 'Chat Project',
 					source: 'chat',
+					mode: 'manual',
 				},
 			});
 		});

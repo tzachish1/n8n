@@ -459,9 +459,10 @@ describe('Execution Lifecycle Hooks', () => {
 		});
 	};
 
-	const nodeEventsTests = () => {
+	const nodeEventsTests = (createHooks: (projectId?: string) => ExecutionLifecycleHooks) => {
 		describe('nodeExecuteBefore', () => {
 			it('should emit node-pre-execute event', async () => {
+				lifecycleHooks = createHooks('project-1');
 				await lifecycleHooks.runHook('nodeExecuteBefore', [nodeName, taskStartedData]);
 
 				expect(eventService.emit).toHaveBeenCalledWith('node-pre-execute', {
@@ -470,12 +471,15 @@ describe('Execution Lifecycle Hooks', () => {
 					nodeName,
 					nodeType,
 					nodeId,
+					mode: lifecycleHooks.mode,
+					projectId: 'project-1',
 				});
 			});
 		});
 
 		describe('nodeExecuteAfter', () => {
 			it('should emit node-post-execute event', async () => {
+				lifecycleHooks = createHooks('project-1');
 				await lifecycleHooks.runHook('nodeExecuteAfter', [nodeName, taskData, runExecutionData]);
 
 				expect(eventService.emit).toHaveBeenCalledWith('node-post-execute', {
@@ -484,6 +488,8 @@ describe('Execution Lifecycle Hooks', () => {
 					nodeName,
 					nodeType,
 					nodeId,
+					mode: lifecycleHooks.mode,
+					projectId: 'project-1',
 				});
 			});
 		});
@@ -756,9 +762,10 @@ describe('Execution Lifecycle Hooks', () => {
 		const createHooks = (
 			executionMode: WorkflowExecuteMode = 'manual',
 			suppressErrorWorkflow?: boolean,
+			projectId?: string,
 		) =>
 			getLifecycleHooksForRegularMain(
-				{ executionMode, workflowData, pushRef, retryOf, userId, suppressErrorWorkflow },
+				{ executionMode, workflowData, pushRef, retryOf, userId, suppressErrorWorkflow, projectId },
 				executionId,
 			);
 
@@ -784,7 +791,7 @@ describe('Execution Lifecycle Hooks', () => {
 		});
 
 		workflowEventTests(userId);
-		nodeEventsTests();
+		nodeEventsTests((projectId) => createHooks('manual', undefined, projectId));
 		externalHooksTests();
 		statisticsTests();
 
@@ -2297,9 +2304,10 @@ describe('Execution Lifecycle Hooks', () => {
 		const createHooks = (
 			executionMode: WorkflowExecuteMode = 'manual',
 			suppressErrorWorkflow?: boolean,
+			projectId?: string,
 		) =>
 			getLifecycleHooksForScalingWorker(
-				{ executionMode, workflowData, pushRef, retryOf, suppressErrorWorkflow },
+				{ executionMode, workflowData, pushRef, retryOf, suppressErrorWorkflow, projectId },
 				executionId,
 			);
 
@@ -2324,7 +2332,7 @@ describe('Execution Lifecycle Hooks', () => {
 			lifecycleHooks = createHooks();
 		});
 
-		nodeEventsTests();
+		nodeEventsTests((projectId) => createHooks('trigger', undefined, projectId));
 		externalHooksTests();
 		statisticsTests();
 
@@ -2721,7 +2729,16 @@ describe('Execution Lifecycle Hooks', () => {
 		});
 
 		workflowEventTests();
-		nodeEventsTests();
+		nodeEventsTests((projectId) =>
+			getLifecycleHooksForSubExecutions(
+				'integrated',
+				executionId,
+				workflowData,
+				undefined,
+				undefined,
+				projectId,
+			),
+		);
 		externalHooksTests();
 		statisticsTests();
 

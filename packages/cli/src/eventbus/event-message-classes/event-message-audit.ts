@@ -1,5 +1,5 @@
 import { EventMessageTypeNames } from 'n8n-workflow';
-import type { JsonValue, WorkflowSettings } from 'n8n-workflow';
+import type { JsonValue, WorkflowExecuteMode, WorkflowSettings } from 'n8n-workflow';
 
 import type { EventNamesAuditType } from '.';
 import { AbstractEventMessage } from './abstract-event-message';
@@ -24,6 +24,7 @@ export interface EventPayloadAudit extends AbstractEventPayload {
 	/** `null` when the event has no workflow row, such as a create that was blocked. */
 	workflowId?: string | null;
 	workflowName?: string;
+	mode?: WorkflowExecuteMode;
 	projectId?: string | null;
 	projectName?: string;
 	activeVersionId?: string | null;

@@ -287,13 +287,17 @@ export class TestRunnerService {
 			});
 		}
 
-		const executionId = await this.workflowRunner.run(data);
-		assert(executionId);
-
 		const { projectId, projectName } = await getWorkflowProjectDetailsSafe(
 			this.ownershipService,
 			workflow.id,
 		);
+		if (abortSignal.aborted) return;
+
+		const executionId = await this.workflowRunner.run({
+			...data,
+			...(projectId ? { projectId, projectName } : {}),
+		});
+		assert(executionId);
 
 		this.eventService.emit('workflow-executed', {
 			user: metadata.userId ? { id: metadata.userId } : undefined,

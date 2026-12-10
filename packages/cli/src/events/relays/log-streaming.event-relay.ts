@@ -32,6 +32,19 @@ const SCIM_SETTINGS_AUDIT_EVENTS = {
 type WorkflowExecutedEvent = RelayEventMap['workflow-executed'];
 type WorkflowExecutedEventWithUser = WorkflowExecutedEvent & { user: UserLike };
 
+// Preserve the audit mode labels used by existing dashboards.
+const sourceToMode: Record<WorkflowExecutedEvent['source'], WorkflowExecuteMode> = {
+	'user-manual': 'manual',
+	'user-retry': 'retry',
+	webhook: 'webhook',
+	trigger: 'trigger',
+	error: 'error',
+	cli: 'cli',
+	integrated: 'integrated',
+	evaluation: 'internal',
+	chat: 'manual',
+};
+
 function hasUser(event: WorkflowExecutedEvent): event is WorkflowExecutedEventWithUser {
 	return event.user !== undefined;
 }
@@ -644,6 +657,7 @@ export class LogStreamingEventRelay extends EventRelay {
 				projectId,
 				projectName,
 				source,
+				mode: sourceToMode[source],
 				...(loginId !== undefined && { loginId }),
 			},
 		});
@@ -667,6 +681,7 @@ export class LogStreamingEventRelay extends EventRelay {
 				projectId,
 				projectName,
 				source,
+				mode: sourceToMode[source],
 				...(loginId !== undefined && { loginId }),
 			},
 		});
@@ -690,6 +705,8 @@ export class LogStreamingEventRelay extends EventRelay {
 		nodeId,
 		nodeName,
 		nodeType,
+		projectId,
+		mode,
 	}: RelayEventMap['node-pre-execute']) {
 		void this.eventBus.sendNodeEvent({
 			eventName: 'n8n.node.started',
@@ -700,6 +717,8 @@ export class LogStreamingEventRelay extends EventRelay {
 				nodeType,
 				nodeName,
 				nodeId,
+				projectId,
+				mode,
 			},
 		});
 	}
@@ -710,6 +729,8 @@ export class LogStreamingEventRelay extends EventRelay {
 		nodeType,
 		nodeName,
 		nodeId,
+		projectId,
+		mode,
 	}: RelayEventMap['node-post-execute']) {
 		void this.eventBus.sendNodeEvent({
 			eventName: 'n8n.node.finished',
@@ -720,6 +741,8 @@ export class LogStreamingEventRelay extends EventRelay {
 				nodeType,
 				nodeName,
 				nodeId,
+				projectId,
+				mode,
 			},
 		});
 	}

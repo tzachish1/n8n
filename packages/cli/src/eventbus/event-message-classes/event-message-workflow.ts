@@ -1,5 +1,5 @@
 import type { IExecutionBase } from '@n8n/db';
-import type { IWorkflowBase } from 'n8n-workflow';
+import type { IWorkflowBase, WorkflowExecuteMode } from 'n8n-workflow';
 import { EventMessageTypeNames } from 'n8n-workflow';
 
 import type { EventNamesWorkflowType } from '.';
@@ -18,6 +18,9 @@ export interface EventPayloadWorkflow extends AbstractEventPayload {
 	executionId?: IExecutionBase['id'];
 
 	workflowId?: IWorkflowBase['id'];
+	workflowName?: string;
+	projectId?: string;
+	mode?: WorkflowExecuteMode;
 
 	/** The agent whose workflow tool started the execution. */
 	agentId?: string;

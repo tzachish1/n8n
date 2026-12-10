@@ -1,5 +1,6 @@
 import { PrometheusMetricsConfig } from '@n8n/config';
 import { Service } from '@n8n/di';
+import { LRUCache } from 'lru-cache';
 import { EventMessageTypeNames } from 'n8n-workflow';
 import promClient, { Counter } from 'prom-client';
 
@@ -8,6 +9,13 @@ import { MessageEventBus } from '@/eventbus/message-event-bus/message-event-bus'
 
 import type { PrometheusMetricsCollector } from './base';
 
+type WorkflowMetricPayload = {
+	workflowId?: string | null;
+	workflowName?: string;
+	mode?: unknown;
+	projectId?: unknown;
+};
+
 /**
  * Creates per-event Prometheus counters driven by MessageEventBus events.
  * Counter names and labels are derived from event name and type (workflow, node, audit).
@@ -15,6 +23,9 @@ import type { PrometheusMetricsCollector } from './base';
 @Service()
 export class PrometheusEventBusMetricsService implements PrometheusMetricsCollector {
 	private readonly countersByEventName = new Map<string, Counter<string>>();
+
+	// Older or partial execution events may omit the project even after a related event carries it.
+	private workflowProjectCache?: LRUCache<string, string>;
 
 	constructor(
 		private readonly eventBus: MessageEventBus,
@@ -27,23 +38,16 @@ export class PrometheusEventBusMetricsService implements PrometheusMetricsCollec
 
 	init() {
 		this.eventBus.on('metrics.eventBus.event', (event: EventMessageTypes) => {
-			const counter = this.toCounter(event);
-			if (counter) {
-				const labels = this.toLabels(event);
-				counter.inc(labels, 1);
-			}
+			const labels = this.toLabels(event);
+			this.toCounter(event.eventName, labels)?.inc(labels, 1);
 		});
 	}
 
-	private toCounter(event: EventMessageTypes): Counter | undefined {
-		const { eventName } = event;
-
+	private toCounter(eventName: string, labels: Record<string, string>): Counter | undefined {
 		if (!this.countersByEventName.has(eventName)) {
 			const metricName = this.toMetricName(eventName);
 
 			if (metricName) {
-				const labels = this.toLabels(event);
-
 				const counter = new promClient.Counter({
 					name: metricName,
 					help: `Total number of ${eventName} events.`,
@@ -80,8 +84,11 @@ export class PrometheusEventBusMetricsService implements PrometheusMetricsCollec
 						: {};
 				}
 
-				if (eventName.startsWith('n8n.audit.workflow')) {
+				if (eventName === 'n8n.audit.workflow.executed') {
 					return this.buildWorkflowLabels(payload);
+				}
+				if (eventName.startsWith('n8n.audit.workflow')) {
+					return this.buildBaseWorkflowLabels(payload);
 				}
 				break;
 
@@ -104,10 +111,31 @@ export class PrometheusEventBusMetricsService implements PrometheusMetricsCollec
 		return {};
 	}
 
-	private buildWorkflowLabels(payload: { workflowId?: unknown; workflowName?: unknown }): Record<
-		string,
-		string
-	> {
+	private buildWorkflowLabels(payload: WorkflowMetricPayload = {}): Record<string, string> {
+		const labels = this.buildBaseWorkflowLabels(payload);
+		if (this.config.includeExecutionModeLabel) {
+			labels.execution_mode =
+				typeof payload.mode === 'string' && payload.mode ? payload.mode : 'unknown';
+		}
+		if (this.config.includeProjectIdLabel) {
+			const { workflowId } = payload;
+			const projectId = typeof payload.projectId === 'string' ? payload.projectId : '';
+			if (workflowId && projectId) {
+				const cache = (this.workflowProjectCache ??= new LRUCache({ max: 10_000 }));
+				cache.set(workflowId, projectId);
+			}
+			labels.project_id =
+				projectId || (workflowId && this.workflowProjectCache?.get(workflowId)) || 'unknown';
+		}
+		return labels;
+	}
+
+	private buildBaseWorkflowLabels(
+		payload: {
+			workflowId?: unknown;
+			workflowName?: unknown;
+		} = {},
+	): Record<string, string> {
 		const labels: Record<string, string> = {};
 		if (this.config.includeWorkflowIdLabel) {
 			labels.workflow_id = typeof payload.workflowId === 'string' ? payload.workflowId : 'unknown';

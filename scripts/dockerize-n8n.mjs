@@ -10,13 +10,15 @@
  *
  * Environment:
  *   IMAGE_BASE_NAME, IMAGE_TAG, RUNNERS_IMAGE_BASE_NAME - image naming
- *   NODE_VERSION, BUILDER_IMAGE, RUNTIME_IMAGE          - read by bake directly
+ *   NODE_VERSION, BUILDER_IMAGE, RUNTIME_IMAGE, RUNTIME_NODE_VERSION - read by bake directly
  *   DOCKER_PLATFORM                                     - cross-platform builds
  *   DOCKER_BUILD_NO_CACHE, DOCKER_BUILD_BASE_IMAGE, DOCKER_BUILD_DISTROLESS,
  *   DOCKER_BUILD_DEBIAN
  *   DOCKER_BUILD_TARBALL_DIR - write per-target docker-archives here instead of
  *                              loading into the daemon (CI image distribution)
  *   CONTAINER_ENGINE                                    - force 'docker' or 'podman'
+ *   HTTP_PROXY, HTTPS_PROXY, NO_PROXY, ALL_PROXY, FTP_PROXY (and lowercase)
+ *                                                       - forwarded to image builds
  */
 
 import { $, echo, fs, chalk, os } from 'zx';
@@ -46,7 +48,13 @@ const imageTag = process.env.IMAGE_TAG || 'local';
 
 // Push directly when the name has a registry host. This avoids the slow
 // --load export and import.
-const hasRegistryHost = (name) => name.split('/').length > 2;
+function hasRegistryHost(name) {
+	const [host, ...repository] = name.split('/');
+	return (
+		repository.length > 0 && (host.includes('.') || host.includes(':') || host === 'localhost')
+	);
+}
+
 const shouldPush = hasRegistryHost(imageBaseName);
 // CI needs a tarball, not images in the daemon. BuildKit writes it directly.
 // This removes the dockerd import and the `docker save` that follows it.
@@ -144,36 +152,59 @@ async function checkPrerequisites() {
 	}
 }
 
+function proxyBuildArgNames() {
+	return ['HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY', 'ALL_PROXY', 'FTP_PROXY']
+		.flatMap((name) => [name, name.toLowerCase()])
+		.filter((name) => process.env[name]);
+}
+
 async function buildWithBake(targets) {
 	const driver = await buildxDriver();
 	const isContainerDriver = driver !== 'docker';
+	// Pass names only so verbose command logs cannot expose proxy credentials.
+	const proxyFlags = proxyBuildArgNames().flatMap((name) => ['--set', `*.args.${name}`]);
 
-	const tarballOutputs = targets.flatMap((t) => [
-		'--set',
-		`${t}.output=type=docker,dest=${path.join(tarballDir ?? '', `${t}.tar`)},compression=zstd,compression-level=3`,
-	]);
-
-	if (tarballDir && !isContainerDriver) {
-		throw new Error(
-			"DOCKER_BUILD_TARBALL_DIR needs a container-driver builder. The 'docker' driver builds " +
-				'into the daemon and cannot write an archive.',
+	const outputFlags = [];
+	if (tarballDir) {
+		if (!isContainerDriver) {
+			throw new Error(
+				"DOCKER_BUILD_TARBALL_DIR needs a container-driver builder. The 'docker' driver builds " +
+					'into the daemon and cannot write an archive.',
+			);
+		}
+		outputFlags.push('--provenance=false');
+		for (const target of targets) {
+			const dest = path.join(tarballDir, `${target}.tar`);
+			outputFlags.push(
+				'--set',
+				`${target}.output=type=docker,dest=${dest},compression=zstd,compression-level=3`,
+			);
+		}
+	} else if (shouldPush) {
+		// The 'docker' driver rejects the attestation flags and pushes Docker media types
+		// by default, so it only needs `--push`.
+		outputFlags.push(
+			...(isContainerDriver
+				? [
+						'--provenance=false',
+						'--sbom=false',
+						'--set',
+						'*.output=type=image,push=true,oci-mediatypes=false',
+					]
+				: ['--push']),
 		);
+	} else if (isContainerDriver) {
+		outputFlags.push('--provenance=false', '--load');
 	}
 
-	const flags = [
-		...(noCache ? ['--no-cache'] : []),
-		// The 'docker' driver builds into the daemon and rejects both flags.
-		...(isContainerDriver
-			? [
-					'--provenance=false',
-					...(tarballDir ? tarballOutputs : [shouldPush ? '--push' : '--load']),
-				]
-			: []),
-	];
+	const flags = [...(noCache ? ['--no-cache'] : []), ...proxyFlags, ...outputFlags];
 
 	echo(chalk.yellow(`INFO: Building ${targets.join(', ')} with docker buildx bake...`));
 	if (tarballDir) echo(chalk.yellow(`INFO: Writing image tarballs to ${tarballDir}`));
-	if (shouldPush) echo(chalk.yellow(`INFO: Registry detected - pushing directly`));
+	if (shouldPush && !tarballDir) {
+		echo(chalk.yellow('INFO: Registry detected - pushing Docker media types directly'));
+	}
+	if (proxyFlags.length > 0) echo(chalk.yellow('INFO: Forwarding proxy settings into build'));
 
 	await $({ verbose: true })`docker buildx bake -f ${BAKE_FILE} ${targets} ${flags}`;
 }
@@ -212,6 +243,7 @@ async function buildWithPodman(platform) {
 			args: [
 				['BUILDER_IMAGE', await bakeVariable('N8N_BUILDER_IMAGE')],
 				['RUNTIME_IMAGE', await bakeVariable('RUNTIME_IMAGE')],
+				['RUNTIME_NODE_VERSION', await bakeVariable('RUNTIME_NODE_VERSION')],
 				['ENABLE_POINTER_COMPRESSION', 'false'],
 			],
 		},
@@ -241,12 +273,14 @@ async function buildWithPodman(platform) {
 	}
 
 	echo(chalk.yellow('INFO: docker buildx bake unavailable - building with podman...'));
+	const proxyFlags = proxyBuildArgNames().flatMap((name) => ['--build-arg', name]);
+	if (proxyFlags.length > 0) echo(chalk.yellow('INFO: Forwarding proxy settings into build'));
 
 	for (const { dockerfile, tag, args } of podmanTargets) {
 		const buildArgs = args.flatMap(([name, value]) => ['--build-arg', `${name}=${value}`]);
 		await $({
 			verbose: true,
-		})`podman build --platform ${platform} --build-arg TARGETPLATFORM=${platform} ${buildArgs} ${noCache ? ['--no-cache'] : []} -t ${tag} -f ${path.join(rootDir, dockerfile)} ${rootDir}`;
+		})`podman build --platform ${platform} --build-arg TARGETPLATFORM=${platform} ${buildArgs} ${proxyFlags} ${noCache ? ['--no-cache'] : []} -t ${tag} -f ${path.join(rootDir, dockerfile)} ${rootDir}`;
 	}
 
 	return podmanTargets.map(({ tag }) => tag);
@@ -281,20 +315,6 @@ async function main() {
 		}
 	}
 
-	// --push applies to every target in the bake call. If only the n8n name
-	// carries a registry, the runners target would push to its Docker Hub
-	// default instead - a 401 at best, a tag in the official repo at worst.
-	if (shouldPush && !hasRegistryHost(runnersImageBaseName)) {
-		echo(
-			chalk.red(
-				`Error: IMAGE_BASE_NAME (${imageBaseName}) has a registry host but ` +
-					`RUNNERS_IMAGE_BASE_NAME (${runnersImageBaseName}) does not. ` +
-					'Set both, or neither.',
-			),
-		);
-		process.exit(1);
-	}
-
 	const targets = selectTargets();
 	const startTime = Date.now();
 	let platform;
@@ -309,6 +329,15 @@ async function main() {
 		if (process.env.DOCKER_PLATFORM) process.env.PLATFORMS = process.env.DOCKER_PLATFORM;
 		if (pointerCompressed) process.env.N8N_PC_TAGS = `${imageBaseName}:${imageTag}`;
 		const plan = await bakePlan(targets);
+		// Registry output applies to all bake targets, including optional images.
+		if (shouldPush && !tarballDir) {
+			const unqualified = targets.flatMap((name) =>
+				plan.target[name].tags.filter((tag) => !hasRegistryHost(tag)),
+			);
+			if (unqualified.length > 0) {
+				throw new Error(`Set a registry host for every image tag: ${unqualified.join(', ')}`);
+			}
+		}
 		platform = plan.target[targets[0]].platforms.join(',');
 		imageNames = targets.map((name) => plan.target[name].tags[0]);
 		await buildWithBake(targets);

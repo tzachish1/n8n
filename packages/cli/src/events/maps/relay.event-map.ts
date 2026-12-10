@@ -362,6 +362,8 @@ export type RelayEventMap = ModuleEventMap & {
 		nodeId?: string;
 		nodeName: string;
 		nodeType?: string;
+		projectId?: string;
+		mode?: WorkflowExecuteMode;
 	};
 
 	'node-post-execute': {
@@ -370,6 +372,8 @@ export type RelayEventMap = ModuleEventMap & {
 		nodeId?: string;
 		nodeName: string;
 		nodeType?: string;
+		projectId?: string;
+		mode?: WorkflowExecuteMode;
 	};
 
 	'hitl-response-actioned': HitlResponseTelemetryPayload;

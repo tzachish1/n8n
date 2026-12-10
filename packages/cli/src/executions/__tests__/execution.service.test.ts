@@ -543,7 +543,7 @@ describe('ExecutionService', () => {
 			expect(call?.[1]).toMatchObject({ loginId: undefined });
 		});
 
-		it('should mark the retry as awaited to completion', async () => {
+		it('should pass the owning project to the retry and await its completion', async () => {
 			const { service, workflowRunner } = buildRetryService();
 			executionPersistence.findWithUnflattenedData.mockResolvedValue(
 				buildCrashedExecution({ lastNodeExecuted: 'Some Node', runData: {} }),
@@ -552,7 +552,11 @@ describe('ExecutionService', () => {
 			await service.retry(retryArgs());
 
 			expect(workflowRunner.run).toHaveBeenCalledWith(
-				expect.objectContaining({ callerAwaitsOutcome: 'completion' }),
+				expect.objectContaining({
+					callerAwaitsOutcome: 'completion',
+					projectId: 'project-1',
+					projectName: 'Test Project',
+				}),
 			);
 		});
 
