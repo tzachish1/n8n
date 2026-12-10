@@ -19,11 +19,13 @@ import {
 
 import {
 	azureAuthHeaders,
+	bearerAuthHeaders,
 	getAnthropicClientIdentity,
 	getOpenAiClientIdentity,
 	withoutHostEnvHeaders,
 } from '../../../utils/host-env-guard';
 import { parseExtraBody } from '../shared/extra-body';
+import { getApimAnthropicURL, withApimHeaders, withApimQuery } from './credentials/apim';
 import { setupApiKeyAuthentication } from './credentials/api-key';
 import { makeAzureFoundryFailedAttemptHandler } from './error-handling';
 import { setupOAuth2Authentication } from './credentials/oauth2';
@@ -170,6 +172,12 @@ export class LmChatAzureOpenAi implements INodeType {
 			}
 
 			const timeout = options.timeout;
+			// Held back from the client constructors: it carries the gateway's secrets, and LangChain
+			// keeps constructor fields for serialization. The fetch layer applies them instead.
+			const { apim, ...azureConfig } = modelConfig;
+			const apimFetch = withApimQuery(withApimHeaders(aiClientFetch, apim), apim);
+			const apimHeaders = apim?.headers ?? {};
+			const redactedHeaders = Object.keys(apimHeaders);
 
 			if (modelFamily === 'anthropic') {
 				// The classic endpoint type addresses /openai/deployments/<name>, which has no Anthropic
@@ -186,14 +194,17 @@ export class LmChatAzureOpenAi implements INodeType {
 					);
 				}
 
-				// Claude in Foundry answers on <resource>/anthropic; the SDK appends /v1/messages.
-				const anthropicURL = new URL(modelConfig.azureFoundryBaseURL).origin + '/anthropic';
+				// Claude in Foundry answers on <resource>/anthropic; the SDK appends /v1/messages. Behind
+				// API Management the gateway stands in for the resource, path prefix included.
+				const anthropicURL = apim
+					? getApimAnthropicURL(apim)
+					: new URL(modelConfig.azureFoundryBaseURL).origin + '/anthropic';
 				// With a key the SDK sends it as x-api-key; with Entra ID the wrapper below sets the bearer
 				// token itself, after the SDK has merged any environment header.
-				const guardedFetch = withoutHostEnvHeaders(
-					aiClientFetch,
-					modelConfig.azureOpenAIApiKey ? { 'x-api-key': modelConfig.azureOpenAIApiKey } : {},
-				);
+				const guardedFetch = withoutHostEnvHeaders(apimFetch, {
+					...apimHeaders,
+					...(modelConfig.azureOpenAIApiKey ? { 'x-api-key': modelConfig.azureOpenAIApiKey } : {}),
+				});
 				const clientOptions: NonNullable<ChatAnthropicInput['clientOptions']> = {
 					fetch: guardedFetch,
 					// undici v7 and the SDK's bundled fetch types disagree structurally
@@ -240,6 +251,7 @@ export class LmChatAzureOpenAi implements INodeType {
 						new N8nLlmTracing(this, {
 							tokensUsageParser: anthropicTokensUsageParser,
 							genAiProviderName: 'anthropic',
+							redactedHeaders,
 						}),
 					],
 					onFailedAttempt: makeN8nLlmFailedAttemptHandler(
@@ -256,9 +268,15 @@ export class LmChatAzureOpenAi implements INodeType {
 
 			if (modelConfig.azureFoundryBaseURL) {
 				const foundryURL = modelConfig.azureFoundryBaseURL;
+				const tokenProvider = modelConfig.azureADTokenProvider;
 				const configuration: ClientOptions = {
 					baseURL: foundryURL,
-					fetch: aiClientFetch,
+					fetch: withoutHostEnvHeaders(apimFetch, {
+						...apimHeaders,
+						...(tokenProvider
+							? { authorization: async () => `Bearer ${await tokenProvider()}` }
+							: bearerAuthHeaders(modelConfig.azureOpenAIApiKey)),
+					}),
 					fetchOptions: {
 						dispatcher: getProxyAgent(
 							foundryURL,
@@ -270,8 +288,8 @@ export class LmChatAzureOpenAi implements INodeType {
 						),
 					},
 				};
-				if (modelConfig.azureADTokenProvider) {
-					configuration.apiKey = modelConfig.azureADTokenProvider;
+				if (tokenProvider) {
+					configuration.apiKey = tokenProvider;
 				}
 				const model = new ChatOpenAI({
 					model: modelName,
@@ -280,7 +298,12 @@ export class LmChatAzureOpenAi implements INodeType {
 					timeout,
 					maxRetries: options.maxRetries ?? 2,
 					configuration,
-					callbacks: [new N8nLlmTracing(this, { tokensUsageParser: openAiTokensUsageParser })],
+					callbacks: [
+						new N8nLlmTracing(this, {
+							tokensUsageParser: openAiTokensUsageParser,
+							redactedHeaders,
+						}),
+					],
 					// The Foundry base URL already ends in /openai/v1, so LangChain appends /responses
 					// or /chat/completions to a path Azure serves either way.
 					useResponsesApi: responsesApiEnabled,
@@ -334,7 +357,7 @@ export class LmChatAzureOpenAi implements INodeType {
 				// Also ensures internal logic (like mapping "maxTokens" to "maxCompletionTokens") is correct
 				model: modelName,
 				azureOpenAIApiDeploymentName: modelName,
-				...modelConfig,
+				...azureConfig,
 				...options,
 				// Set after options so nothing can unset it. An explicit '' keeps LangChain from
 				// reading AZURE_OPENAI_API_KEY when Entra ID is used
@@ -342,15 +365,17 @@ export class LmChatAzureOpenAi implements INodeType {
 				azureOpenAIEndpoint,
 				timeout,
 				maxRetries: options.maxRetries ?? 2,
-				callbacks: [new N8nLlmTracing(this, { tokensUsageParser: openAiTokensUsageParser })],
+				callbacks: [
+					new N8nLlmTracing(this, { tokensUsageParser: openAiTokensUsageParser, redactedHeaders }),
+				],
 				configuration: {
-					fetch: withoutHostEnvHeaders(
-						aiClientFetch,
-						azureAuthHeaders({
+					fetch: withoutHostEnvHeaders(apimFetch, {
+						...apimHeaders,
+						...azureAuthHeaders({
 							apiKey: modelConfig.azureOpenAIApiKey,
 							tokenProvider: modelConfig.azureADTokenProvider,
 						}),
-					),
+					}),
 					...getOpenAiClientIdentity(),
 					fetchOptions: {
 						// Same host the client dials, so NO_PROXY and the egress filter apply to it.

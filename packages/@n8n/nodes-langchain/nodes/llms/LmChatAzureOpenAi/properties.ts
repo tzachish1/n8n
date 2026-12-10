@@ -65,7 +65,7 @@ export const properties: INodeProperties[] = [
 		required: true,
 		builderHint: {
 			propertyHint:
-				'Set the project parameter before you list deployments. The list needs a Microsoft Foundry credential. With a classic credential, use the id mode and enter the deployment name.',
+				'Set the project parameter before you list deployments. The list needs a Microsoft Foundry credential, or a credential with Approved Models set. Otherwise, use the id mode and enter the deployment name.',
 		},
 		modes: [
 			{
@@ -86,7 +86,7 @@ export const properties: INodeProperties[] = [
 			},
 		],
 		description:
-			'The deployment to use. Choose from the list (Microsoft Foundry credentials only), or enter the deployment name.',
+			'The deployment to use. Choose from the list (Microsoft Foundry credentials, or credentials with Approved Models set), or enter the deployment name.',
 		displayOptions: {
 			show: {
 				'@version': [{ _cnd: { gte: 1.1 } }],

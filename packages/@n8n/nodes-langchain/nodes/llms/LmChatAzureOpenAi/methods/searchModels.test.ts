@@ -257,4 +257,157 @@ describe('LmChatAzureOpenAi -> searchModels', () => {
 
 		expect(result).toEqual({ results: [{ name: 'my-gpt4-display', value: 'my-gpt4' }] });
 	});
+
+	describe('Approved Models', () => {
+		const sorted = [
+			{ name: 'gpt-4o', value: 'gpt-4o' },
+			{ name: 'gpt-4o-mini', value: 'gpt-4o-mini' },
+			{ name: 'o3-mini', value: 'o3-mini' },
+		];
+
+		it('lists them for a classic api-key credential without calling Azure', async () => {
+			ctx.getNodeParameter = vi
+				.fn()
+				.mockReturnValueOnce(AuthenticationType.ApiKey)
+				.mockReturnValueOnce('');
+			ctx.getCredentials = vi.fn().mockResolvedValue({
+				apiKey: 'secret-key',
+				resourceName: 'my-resource',
+				approvedModels: 'o3-mini, gpt-4o-mini,gpt-4o',
+			});
+
+			const result = await searchModels.call(ctx);
+
+			expect(result).toEqual({ results: sorted });
+			expect(listAzureOpenAiModelsSpy).not.toHaveBeenCalled();
+		});
+
+		it('lists them for an Entra ID credential without requesting a token', async () => {
+			ctx.getNodeParameter = vi
+				.fn()
+				.mockReturnValueOnce(AuthenticationType.EntraOAuth2)
+				.mockReturnValueOnce('');
+			ctx.getCredentials = vi.fn().mockResolvedValue({
+				resourceName: 'my-resource',
+				approvedModels: 'gpt-4o\ngpt-4o-mini\no3-mini',
+			});
+
+			const result = await searchModels.call(ctx);
+
+			expect(result).toEqual({ results: sorted });
+			expect(n8nOAuth2TokenCredentialSpy).not.toHaveBeenCalled();
+			expect(getTokenSpy).not.toHaveBeenCalled();
+			expect(listAzureOpenAiModelsSpy).not.toHaveBeenCalled();
+		});
+
+		it('lists them for an API Management credential', async () => {
+			ctx.getNodeParameter = vi
+				.fn()
+				.mockReturnValueOnce(AuthenticationType.EntraOAuth2)
+				.mockReturnValueOnce('');
+			ctx.getCredentials = vi.fn().mockResolvedValue({
+				endpointType: 'foundry',
+				useApim: true,
+				apimBasePath: 'https://my-apim.azure-api.net',
+				approvedModels: 'gpt-4o',
+			});
+
+			const result = await searchModels.call(ctx);
+
+			expect(result).toEqual({ results: [{ name: 'gpt-4o', value: 'gpt-4o' }] });
+			expect(listAzureOpenAiModelsSpy).not.toHaveBeenCalled();
+		});
+
+		it('takes them over the Foundry deployments list', async () => {
+			ctx.getNodeParameter = vi
+				.fn()
+				.mockReturnValueOnce(AuthenticationType.ApiKey)
+				.mockReturnValueOnce('my-project');
+			ctx.getCredentials = vi.fn().mockResolvedValue({
+				apiKey: 'secret-key',
+				endpointType: 'foundry',
+				foundryEndpoint: 'https://my-resource.services.ai.azure.com/openai/v1',
+				approvedModels: 'gpt-4o',
+			});
+
+			const result = await searchModels.call(ctx);
+
+			expect(result).toEqual({ results: [{ name: 'gpt-4o', value: 'gpt-4o' }] });
+			expect(listAzureOpenAiModelsSpy).not.toHaveBeenCalled();
+		});
+
+		it('filters them by the search term, ignoring case, and drops duplicates', async () => {
+			ctx.getNodeParameter = vi
+				.fn()
+				.mockReturnValueOnce(AuthenticationType.ApiKey)
+				.mockReturnValueOnce('');
+			ctx.getCredentials = vi.fn().mockResolvedValue({
+				apiKey: 'secret-key',
+				approvedModels: 'gpt-4o-mini,O3-Mini,gpt-4o,gpt-4o-mini',
+			});
+
+			const result = await searchModels.call(ctx, 'GPT');
+
+			expect(result).toEqual({
+				results: [
+					{ name: 'gpt-4o', value: 'gpt-4o' },
+					{ name: 'gpt-4o-mini', value: 'gpt-4o-mini' },
+				],
+			});
+		});
+
+		it('falls through to the Foundry deployments list when only separators are set', async () => {
+			ctx.getNodeParameter = vi
+				.fn()
+				.mockReturnValueOnce(AuthenticationType.ApiKey)
+				.mockReturnValueOnce('my-project');
+			ctx.getCredentials = vi.fn().mockResolvedValue({
+				apiKey: 'secret-key',
+				endpointType: 'foundry',
+				foundryEndpoint: 'https://my-resource.services.ai.azure.com/openai/v1',
+				approvedModels: ' , \n ',
+			});
+
+			const result = await searchModels.call(ctx);
+
+			expect(listAzureOpenAiModelsSpy).toHaveBeenCalledWith(
+				expect.objectContaining({ baseURL: 'https://my-resource.services.ai.azure.com' }),
+			);
+			expect(result).toEqual({ results: [{ name: 'my-gpt4-display', value: 'my-gpt4' }] });
+		});
+
+		it('still rejects a classic credential without them, and says how to add them', async () => {
+			ctx.getNodeParameter = vi
+				.fn()
+				.mockReturnValueOnce(AuthenticationType.ApiKey)
+				.mockReturnValueOnce('');
+			ctx.getCredentials = vi.fn().mockResolvedValue({
+				apiKey: 'secret-key',
+				resourceName: 'my-resource',
+				approvedModels: '',
+			});
+
+			await expect(searchModels.call(ctx)).rejects.toThrow("credential's Approved Models");
+		});
+
+		it.each([AuthenticationType.ApiKey, AuthenticationType.EntraOAuth2])(
+			'asks for them on an API Management credential (%s) rather than calling the resource',
+			async (authentication) => {
+				ctx.getNodeParameter = vi.fn().mockReturnValueOnce(authentication).mockReturnValueOnce('');
+				ctx.getCredentials = vi.fn().mockResolvedValue({
+					apiKey: 'secret-key',
+					endpointType: 'foundry',
+					project: 'my-project',
+					useApim: true,
+					apimBasePath: 'https://my-apim.azure-api.net',
+				});
+
+				await expect(searchModels.call(ctx)).rejects.toThrow(
+					'Deployments cannot be listed through API Management',
+				);
+				expect(getTokenSpy).not.toHaveBeenCalled();
+				expect(listAzureOpenAiModelsSpy).not.toHaveBeenCalled();
+			},
+		);
+	});
 });

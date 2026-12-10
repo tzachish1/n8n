@@ -47,6 +47,46 @@ export interface AzureOpenAIBaseModelConfig {
 	 * against this URL instead of AzureChatOpenAI's deployment-based path.
 	 */
 	azureFoundryBaseURL?: string;
+	/**
+	 * Set when the credential routes through Azure API Management. Not a LangChain option:
+	 * the node takes it off before building a client, since it carries credential secrets.
+	 */
+	apim?: ApimConfig;
+}
+
+/** A name/value row of the APIM query parameter and header collections. */
+export interface ApimEntry {
+	name?: string;
+	value?: string;
+}
+
+/**
+ * The API Management fields both Microsoft Foundry credentials carry. Saved credentials hold
+ * these exact names and shapes.
+ */
+export interface ApimCredentialFields {
+	useApim?: boolean;
+	apimBasePath?: string;
+	apimQueryParams?: { params?: ApimEntry[] };
+	apimHeaders?: { headers?: ApimEntry[] };
+}
+
+/** API Management routing resolved from a credential with `useApim` on. */
+export interface ApimConfig {
+	/** Gateway URL that stands in for the Azure resource host, without a trailing slash. */
+	basePath: string;
+	queryParams: Record<string, string>;
+	headers: Record<string, string>;
+}
+
+/** What `N8nOAuth2TokenCredential.getDeploymentDetails` reads from an Entra ID credential. */
+export interface AzureDeploymentDetails {
+	apiVersion: string;
+	endpoint?: string;
+	resourceName: string;
+	endpointType?: 'classic' | 'foundry';
+	foundryEndpoint?: string;
+	apim?: ApimConfig;
 }
 
 /**
@@ -103,15 +143,18 @@ type TokenData = OAuth2CredentialData['oauthTokenData'] & {
 	expires_on: number;
 	ext_expires_on: number;
 };
-export type AzureEntraCognitiveServicesOAuth2ApiCredential = OAuth2CredentialData & {
-	customScopes: boolean;
-	authentication: string;
-	apiVersion?: string;
-	endpoint?: string;
-	resourceName?: string;
-	endpointType?: 'classic' | 'foundry';
-	foundryEndpoint?: string;
-	project?: string;
-	tenantId: string;
-	oauthTokenData?: TokenData;
-};
+export type AzureEntraCognitiveServicesOAuth2ApiCredential = OAuth2CredentialData &
+	ApimCredentialFields & {
+		customScopes: boolean;
+		authentication: string;
+		apiVersion?: string;
+		endpoint?: string;
+		resourceName?: string;
+		endpointType?: 'classic' | 'foundry';
+		foundryEndpoint?: string;
+		project?: string;
+		tenantId: string;
+		oauthTokenData?: TokenData;
+		/** Comma- or newline-separated deployment names offered by the deployment list. */
+		approvedModels?: string;
+	};

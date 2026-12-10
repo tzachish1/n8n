@@ -1,5 +1,7 @@
 import type { ICredentialType, INodeProperties } from 'n8n-workflow';
 
+import { azureApimCredentialProperties, azureApprovedModelsProperty } from '../utils/azure-apim';
+
 const defaultScopes = ['openid', 'offline_access'];
 
 export class AzureEntraCognitiveServicesOAuth2Api implements ICredentialType {
@@ -38,7 +40,7 @@ export class AzureEntraCognitiveServicesOAuth2Api implements ICredentialType {
 			type: 'string',
 			required: true,
 			default: '',
-			displayOptions: { show: { endpointType: ['classic'] } },
+			displayOptions: { show: { endpointType: ['classic'] }, hide: { useApim: [true] } },
 		},
 		{
 			displayName: 'API Version',
@@ -55,7 +57,7 @@ export class AzureEntraCognitiveServicesOAuth2Api implements ICredentialType {
 			required: true,
 			default: '',
 			placeholder: 'https://<resource>.services.ai.azure.com/openai/v1',
-			displayOptions: { show: { endpointType: ['foundry'] } },
+			displayOptions: { show: { endpointType: ['foundry'] }, hide: { useApim: [true] } },
 			hint: 'The full Microsoft Foundry OpenAI-compatible base URL.',
 		},
 		{
@@ -63,7 +65,7 @@ export class AzureEntraCognitiveServicesOAuth2Api implements ICredentialType {
 			name: 'project',
 			type: 'string',
 			default: '',
-			displayOptions: { show: { endpointType: ['foundry'] } },
+			displayOptions: { show: { endpointType: ['foundry'] }, hide: { useApim: [true] } },
 			description:
 				'Optional. The Microsoft Foundry project that owns your deployments. n8n uses it to list the deployments. The project overview page in the Foundry portal shows the name.',
 		},
@@ -73,7 +75,7 @@ export class AzureEntraCognitiveServicesOAuth2Api implements ICredentialType {
 			type: 'string',
 			default: undefined,
 			placeholder: 'https://<resource>.openai.azure.com',
-			displayOptions: { show: { endpointType: ['classic'] } },
+			displayOptions: { show: { endpointType: ['classic'] }, hide: { useApim: [true] } },
 			hint: 'Optional. Defaults to https://<resourceName>.openai.azure.com.',
 		},
 		{
@@ -87,6 +89,8 @@ export class AzureEntraCognitiveServicesOAuth2Api implements ICredentialType {
 			description: 'The Directory (tenant) ID of the Entra app registration',
 			placeholder: 'e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx',
 		},
+		...azureApimCredentialProperties(),
+		azureApprovedModelsProperty(),
 		{
 			displayName: 'Authorization URL',
 			name: 'authUrl',
@@ -119,12 +123,16 @@ export class AzureEntraCognitiveServicesOAuth2Api implements ICredentialType {
 			default: 'body',
 		},
 		{
-			// Hidden, not removed: the `scope` expression below still reads it, so a saved value
-			// keeps resolving. An app-only sign-in has no browser consent step for a scope to steer.
+			// Offered only with API Management, where the scope names the token audience for a
+			// gateway that validates its own app registration. Elsewhere it is not displayed, so the
+			// runtime drops it and the `scope` expression below falls back to the default.
 			displayName: 'Custom Scopes',
 			name: 'customScopes',
-			type: 'hidden',
+			type: 'boolean',
 			default: false,
+			displayOptions: { show: { useApim: [true] } },
+			description:
+				'Whether to request the token for a custom audience instead of https://cognitiveservices.azure.com',
 		},
 		{
 			displayName: 'Auth URI Query Parameters',
@@ -138,8 +146,12 @@ export class AzureEntraCognitiveServicesOAuth2Api implements ICredentialType {
 		{
 			displayName: 'Enabled Scopes',
 			name: 'enabledScopes',
-			type: 'hidden',
+			type: 'string',
 			default: defaultScopes.join(' '),
+			placeholder: 'api://00000000-0000-0000-0000-000000000000/.default',
+			displayOptions: { show: { useApim: [true], customScopes: [true] } },
+			description:
+				'Space-separated scopes. The first one that is not an OpenID scope sets the token audience.',
 		},
 		{
 			displayName: 'Scope',
