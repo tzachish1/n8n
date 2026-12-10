@@ -4,6 +4,7 @@ import type { Mocked } from 'vitest';
 
 import { testCredentialResolverContract, testHelpers } from './resolver-contract-tests';
 import type { OAuth2TokenIntrospectionIdentifier } from '../identifiers/oauth2-introspection-identifier';
+import type { OAuth2JwtClaimIdentifier } from '../identifiers/oauth2-jwt-claim-identifier';
 import type { OAuth2UserInfoIdentifier } from '../identifiers/oauth2-userinfo-identifier';
 import { OAuthCredentialResolver } from '../oauth-credential-resolver';
 import type { DynamicCredentialEntryStorage } from '../storage/dynamic-credential-entry-storage';
@@ -12,6 +13,7 @@ describe('OAuthCredentialResolver', () => {
 	let mockLogger: Mocked<Logger>;
 	let mockIdentifier: Mocked<OAuth2TokenIntrospectionIdentifier>;
 	let mockIdentifierUserInfo: Mocked<OAuth2UserInfoIdentifier>;
+	let mockIdentifierJwtClaim: Mocked<OAuth2JwtClaimIdentifier>;
 	let mockStorage: Mocked<DynamicCredentialEntryStorage>;
 	let mockCipher: Mocked<Cipher>;
 
@@ -40,6 +42,11 @@ describe('OAuthCredentialResolver', () => {
 			resolve: vi.fn(),
 			validateOptions: vi.fn(),
 		} as unknown as Mocked<OAuth2UserInfoIdentifier>;
+
+		mockIdentifierJwtClaim = {
+			resolve: vi.fn(),
+			validateOptions: vi.fn(),
+		} as unknown as Mocked<OAuth2JwtClaimIdentifier>;
 
 		mockStorage = {
 			getCredentialData: vi.fn(),
@@ -96,6 +103,7 @@ describe('OAuthCredentialResolver', () => {
 				mockLogger,
 				mockIdentifier,
 				mockIdentifierUserInfo,
+				mockIdentifierJwtClaim,
 				mockStorage,
 				mockCipher,
 			);
@@ -146,6 +154,7 @@ describe('OAuthCredentialResolver', () => {
 				mockLogger,
 				mockIdentifier,
 				mockIdentifierUserInfo,
+				mockIdentifierJwtClaim,
 				mockStorage,
 				mockCipher,
 			);
@@ -371,6 +380,30 @@ describe('OAuthCredentialResolver', () => {
 
 				expect(mockIdentifierUserInfo.resolve).toHaveBeenCalledWith(context, userInfoOptions);
 				expect(mockIdentifier.resolve).not.toHaveBeenCalled();
+			});
+
+			it('should use the JWT claim identifier when validation is oauth2-jwt-claim', async () => {
+				const context = testHelpers.createContext('access-token-xyz');
+				const jwtClaimOptions = {
+					metadataUri: 'https://auth.example.com/.well-known/openid-configuration',
+					subjectClaim: 'oid',
+					validation: 'oauth2-jwt-claim' as const,
+					audience: 'api://n8n',
+				};
+				const handle = testHelpers.createHandle(jwtClaimOptions);
+
+				mockIdentifierJwtClaim.resolve.mockResolvedValue('jwt-subject-789');
+				mockStorage.getCredentialData.mockResolvedValue('encrypted-data');
+				mockCipher.decryptV2.mockResolvedValue('{"apiKey":"test-key"}');
+
+				await resolver.getSecret('cred-123', context, handle);
+
+				expect(mockIdentifierJwtClaim.resolve).toHaveBeenCalledWith(
+					context,
+					expect.objectContaining(jwtClaimOptions),
+				);
+				expect(mockIdentifier.resolve).not.toHaveBeenCalled();
+				expect(mockIdentifierUserInfo.resolve).not.toHaveBeenCalled();
 			});
 
 			it('should route validateOptions to correct identifier based on validation method', async () => {

@@ -2,6 +2,7 @@ import type {
 	CredentialResolver,
 	CredentialResolverAffectedWorkflow,
 	CredentialResolverType,
+	OidcSeedSource,
 } from '@n8n/api-types';
 
 import type { IRestApiContext } from '../types';
@@ -30,7 +31,12 @@ export async function getCredentialResolver(
 
 export async function createCredentialResolver(
 	context: IRestApiContext,
-	payload: { name: string; type: string; config: Record<string, unknown> },
+	payload: {
+		name: string;
+		type: string;
+		config: Record<string, unknown>;
+		oidcSeedSource?: OidcSeedSource | null;
+	},
 ): Promise<CredentialResolver> {
 	return await makeRestApiRequest(context, 'POST', '/credential-resolvers', payload);
 }
@@ -43,6 +49,7 @@ export async function updateCredentialResolver(
 		type: string;
 		config: Record<string, unknown>;
 		clearCredentials?: boolean;
+		oidcSeedSource?: OidcSeedSource | null;
 	},
 ): Promise<CredentialResolver> {
 	return await makeRestApiRequest(context, 'PATCH', `/credential-resolvers/${resolverId}`, payload);

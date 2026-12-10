@@ -34,6 +34,7 @@ import type {
 } from 'n8n-workflow';
 
 import type { ConcurrencyQueueType } from '@/concurrency/concurrency-control.service';
+import type { LazySeedSkipReason } from '@/credentials/lazy-seed-provider.interface';
 import type {
 	ClosedHostStatus,
 	PromotionFailureKind,
@@ -459,6 +460,62 @@ export type RelayEventMap = ModuleEventMap & {
 		user: UserLike;
 		authenticationMethod: AuthenticationMethod;
 		assertedEmail: string;
+	};
+
+	/**
+	 * OIDC Graph credential seeding. Payloads carry ids, types and reasons only,
+	 * never token material.
+	 */
+	'oidc-graph-token-captured': {
+		userId: string;
+		resolverId: string;
+		credentialId: string;
+		credentialType: string;
+	};
+
+	'oidc-graph-token-seed-failed': {
+		userId: string;
+		resolverId: string;
+		credentialId?: string;
+		errorMessage: string;
+	};
+
+	'oidc-graph-token-skipped': {
+		userId: string;
+		reason:
+			| 'no_refresh_token'
+			| 'no_resolvers_configured'
+			| 'no_user_access_token'
+			| 'obo_exchange_failed';
+	};
+
+	/** A webhook request seeded a credential the caller had no stored tokens for. */
+	'oidc-graph-token-lazy-seeded': {
+		userId: string;
+		/** The `sub`/`oid` claim the resolver keys the credential on. */
+		subject: string;
+		resolverId: string;
+		credentialId: string;
+		credentialType: string;
+		/** Whether the user was provisioned during this attempt. */
+		userProvisioned: boolean;
+	};
+
+	'oidc-graph-token-lazy-seed-failed': {
+		/** Absent when the user could not be resolved. */
+		userId?: string;
+		subject: string;
+		resolverId: string;
+		credentialId: string;
+		errorMessage: string;
+	};
+
+	'oidc-graph-token-lazy-seed-skipped': {
+		subject?: string;
+		userId?: string;
+		resolverId: string;
+		credentialId: string;
+		reason: LazySeedSkipReason;
 	};
 
 	'user-changed-role': {

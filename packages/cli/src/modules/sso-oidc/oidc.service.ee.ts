@@ -5,6 +5,8 @@ import { GlobalConfig } from '@n8n/config';
 import {
 	AuthIdentity,
 	AuthIdentityRepository,
+	type CredentialsEntity,
+	CredentialsRepository,
 	isPerson,
 	isValidEmail,
 	GLOBAL_MEMBER_ROLE,
@@ -12,20 +14,23 @@ import {
 	PersonRepository,
 	SettingsRepository,
 	UserRepository,
+	WorkflowRepository,
 } from '@n8n/db';
 import { OnPubSubEvent } from '@n8n/decorators';
 import { Container, Service } from '@n8n/di';
 import { isRecord } from '@n8n/utils/is-record';
 import { randomUUID } from 'crypto';
 import { Cipher, InstanceSettings } from 'n8n-core';
-import { jsonParse } from 'n8n-workflow';
+import { jsonParse, type IDataObject } from 'n8n-workflow';
 import type * as openidClientTypes from 'openid-client';
 import { inspect } from 'util';
 
 import { BadRequestError, ForbiddenError, UserError } from '@n8n/errors';
+import { DynamicCredentialResolverRepository } from '@/modules/dynamic-credentials.ee/database/repositories/credential-resolver.repository';
 import { buildOidcClaimsContext } from '@/modules/provisioning.ee/claims-context.builder';
 import { ProvisioningService } from '@/modules/provisioning.ee/provisioning.service.ee';
-import { JwtService, UrlService } from '@n8n/backend-services';
+import { OauthService } from '@/oauth/oauth.service';
+import { EventService, JwtService, UrlService } from '@n8n/backend-services';
 import {
 	assertAuthenticationMethodCanBeEnabled,
 	emitSsoLoginDisabled,
@@ -39,7 +44,9 @@ import {
 	OIDC_CLIENT_SECRET_REDACTED_VALUE,
 	OIDC_ID_TOKEN_PURPOSE,
 	OIDC_PREFERENCES_DB_KEY,
+	OIDC_SEED_SOURCE,
 } from './constants';
+import { GraphTokenExchanger } from './services/graph-token-exchanger.service';
 
 const DEFAULT_OIDC_CONFIG: OidcConfigDto = {
 	clientId: '',
@@ -99,6 +106,8 @@ function isMissing(value: unknown): value is null | undefined {
 	return value === undefined || value === null;
 }
 
+type SeedCandidate = { credential: CredentialsEntity; resolverId: string };
+
 @Service()
 export class OidcService {
 	private oidcConfig: OidcRuntimeConfig = DEFAULT_OIDC_RUNTIME_CONFIG;
@@ -119,6 +128,14 @@ export class OidcService {
 		private readonly provisioningService: ProvisioningService,
 		private readonly outboundHttp: OutboundHttp,
 		private readonly personRepository: PersonRepository,
+		// Graph credential seeding. Kept after the upstream parameters so upstream
+		// reordering does not shift them; only used when seeding is enabled.
+		private readonly oauthService: OauthService,
+		private readonly credentialsRepository: CredentialsRepository,
+		private readonly eventService: EventService,
+		private readonly resolverRepository: DynamicCredentialResolverRepository,
+		private readonly workflowRepository: WorkflowRepository,
+		private readonly graphTokenExchanger: GraphTokenExchanger,
 	) {}
 
 	async init() {
@@ -249,8 +266,13 @@ export class OidcService {
 		return nonce;
 	}
 
+	/** Whether users can sign in with OIDC now. */
+	isLoginEnabled(): boolean {
+		return this.oidcConfig.loginEnabled && isOidcCurrentAuthenticationMethod();
+	}
+
 	assertOidcLoginEnabled(): void {
-		if (!this.oidcConfig.loginEnabled || !isOidcCurrentAuthenticationMethod()) {
+		if (!this.isLoginEnabled()) {
 			throw new ForbiddenError('OIDC login is not enabled');
 		}
 	}
@@ -382,6 +404,7 @@ export class OidcService {
 			}
 
 			await this.applySsoProvisioning(openidUser.user, claims, userInfo, tokens.access_token);
+			await this.autoSeedGraphCredentials(openidUser.user, tokens);
 
 			return { user: openidUser.user, idToken: tokens.id_token };
 		}
@@ -405,6 +428,7 @@ export class OidcService {
 
 			await this.authIdentityRepository.save(id);
 			await this.applySsoProvisioning(foundPerson, claims, userInfo, tokens.access_token);
+			await this.autoSeedGraphCredentials(foundPerson, tokens);
 
 			return { user: foundPerson, idToken: tokens.id_token };
 		}
@@ -434,6 +458,7 @@ export class OidcService {
 		});
 
 		await this.applySsoProvisioning(user, claims, userInfo, tokens.access_token);
+		await this.autoSeedGraphCredentials(user, tokens);
 
 		return { user, idToken: tokens.id_token };
 	}
@@ -504,14 +529,18 @@ export class OidcService {
 	}
 
 	/**
-	 * Throws if the email is not verified. By default only an explicit `false` is
-	 * rejected; `emailVerifiedRequired` also rejects an absent claim.
+	 * Whether an email claim may be used to link an existing account. By default only
+	 * an explicit `false` is rejected; `emailVerifiedRequired` also rejects an absent claim.
 	 */
-	private assertEmailVerified(emailVerified: unknown): void {
+	isEmailVerifiedForLinking(emailVerified: unknown): boolean {
 		const isVerified = emailVerified === true || emailVerified === 'true';
 		const isExplicitlyUnverified = emailVerified === false || emailVerified === 'false';
 
-		if (isExplicitlyUnverified || (this.oidcConfig.emailVerifiedRequired && !isVerified)) {
+		return !isExplicitlyUnverified && (!this.oidcConfig.emailVerifiedRequired || isVerified);
+	}
+
+	private assertEmailVerified(emailVerified: unknown): void {
+		if (!this.isEmailVerifiedForLinking(emailVerified)) {
 			throw new BadRequestError('Email address is not verified by the identity provider');
 		}
 	}
@@ -809,6 +838,290 @@ export class OidcService {
 			buildOidcClaimsContext(claims, userInfo),
 			claims[provisioningConfig.scopesInstanceRoleClaimName],
 		);
+	}
+
+	/**
+	 * Applies the role-mapping login gate to access token claims outside an
+	 * interactive login, so seeding never provisions or acts for a denied user.
+	 */
+	async assertClaimsAllowedToSignIn(claims: Record<string, unknown>): Promise<void> {
+		await this.assertProvisioningLoginAllowed(claims, claims);
+	}
+
+	/**
+	 * After an OIDC login, exchanges the user's access token for a Graph token
+	 * (On-Behalf-Of) and stores it in every resolvable credential bound to a
+	 * resolver that opted in to OIDC seeding, via the same path as the
+	 * `/credentials/:id/seed` endpoint.
+	 *
+	 * Inert unless `graphAutoSeedEnabled`. Per-credential failures are isolated
+	 * and, with `graphSeedFailOpen` (the default), never block the login.
+	 */
+	private async autoSeedGraphCredentials(
+		user: Person,
+		tokens: { access_token?: string },
+	): Promise<void> {
+		const { graphAutoSeedEnabled, graphSeedFailOpen } = this.globalConfig.sso.oidc;
+		if (!graphAutoSeedEnabled) return;
+
+		const resolverIds = await this.findOptedInResolverIds();
+		if (resolverIds.length === 0) {
+			this.eventService.emit('oidc-graph-token-skipped', {
+				userId: user.id,
+				reason: 'no_resolvers_configured',
+			});
+			return;
+		}
+
+		// The OBO assertion must be the n8n-audience access token, which the IdP only
+		// issues when the login requests an API scope for the n8n app.
+		const userAccessToken = tokens.access_token;
+		if (!userAccessToken) {
+			this.logger.warn(
+				'OIDC Graph auto-seed: the IdP returned no access token to use as the OBO assertion. ' +
+					'Request an API scope for the n8n app so the login returns one.',
+				{ userId: user.id },
+			);
+			this.eventService.emit('oidc-graph-token-skipped', {
+				userId: user.id,
+				reason: 'no_user_access_token',
+			});
+			return;
+		}
+
+		const { clientId, clientSecret } = this.getLazySeedRuntimeConfig();
+		const graphTokens = await this.graphTokenExchanger.exchange({
+			userId: user.id,
+			clientId,
+			clientSecret,
+			userAccessToken,
+			resolveTokenEndpoint: async () =>
+				(await this.getOidcConfiguration()).serverMetadata().token_endpoint,
+		});
+		// The exchanger has already audited the failure and applied `graphSeedFailOpen`.
+		if (!graphTokens) return;
+
+		if (!graphTokens.refresh_token) {
+			this.logger.warn(
+				'OIDC Graph auto-seed: the OBO response contained no refresh token. ' +
+					'Grant the `offline_access` permission to the n8n app registration.',
+				{ userId: user.id },
+			);
+			this.eventService.emit('oidc-graph-token-skipped', {
+				userId: user.id,
+				reason: 'no_refresh_token',
+			});
+			return;
+		}
+
+		let candidates: SeedCandidate[];
+		try {
+			candidates = await this.resolveSeedCandidates(resolverIds);
+		} catch (error) {
+			const errorMessage = error instanceof Error ? error.message : String(error);
+			this.logger.error('OIDC Graph auto-seed: failed to load candidate credentials', {
+				userId: user.id,
+				resolverIds,
+				errorMessage,
+			});
+			this.eventService.emit('oidc-graph-token-seed-failed', {
+				userId: user.id,
+				resolverId: resolverIds.join(','),
+				errorMessage,
+			});
+			if (!graphSeedFailOpen) throw error;
+			return;
+		}
+
+		if (candidates.length === 0) {
+			this.logger.debug('OIDC Graph auto-seed: no resolvable credentials to seed', {
+				userId: user.id,
+				resolverIds,
+			});
+			return;
+		}
+
+		const oauthTokenData: IDataObject = {
+			access_token: graphTokens.access_token,
+			refresh_token: graphTokens.refresh_token,
+			token_type: 'Bearer',
+			expires_in: graphTokens.expires_in ?? 3599,
+		};
+		const getResolverValidation = this.memoizeResolverValidation();
+
+		for (const { credential, resolverId } of candidates) {
+			try {
+				// The identity is what the resolver validates, not what the credential
+				// stores. A JWT-claim resolver verifies it against the n8n app's audience,
+				// which the Graph token lacks; the other methods accept the Graph token.
+				const identity =
+					(await getResolverValidation(resolverId)) === 'oauth2-jwt-claim'
+						? userAccessToken
+						: graphTokens.access_token;
+
+				await this.oauthService.saveDynamicCredential(
+					credential,
+					{ oauthTokenData },
+					identity,
+					resolverId,
+					{ source: 'oidc-self-seed', enrolledAt: Date.now(), userId: user.id },
+				);
+
+				this.eventService.emit('oidc-graph-token-captured', {
+					userId: user.id,
+					resolverId,
+					credentialId: credential.id,
+					credentialType: credential.type,
+				});
+				this.logger.info('OIDC Graph auto-seed: credential populated for user', {
+					userId: user.id,
+					credentialId: credential.id,
+					resolverId,
+				});
+			} catch (error) {
+				const errorMessage = error instanceof Error ? error.message : String(error);
+				this.logger.warn('OIDC Graph auto-seed: failed to seed credential', {
+					userId: user.id,
+					credentialId: credential.id,
+					resolverId,
+					errorMessage,
+				});
+				this.eventService.emit('oidc-graph-token-seed-failed', {
+					userId: user.id,
+					resolverId,
+					credentialId: credential.id,
+					errorMessage,
+				});
+				if (!graphSeedFailOpen) throw error;
+			}
+		}
+	}
+
+	/** IDs of resolvers that opted in to OIDC seeding, for the lazy-seed provider. */
+	async getOptedInResolverIds(): Promise<Set<string>> {
+		return new Set(await this.findOptedInResolverIds());
+	}
+
+	getLazySeedRuntimeConfig(): { clientId: string; clientSecret: string } {
+		return { clientId: this.oidcConfig.clientId, clientSecret: this.oidcConfig.clientSecret };
+	}
+
+	/** The IdP token endpoint, or `undefined` when discovery fails. */
+	async getLazySeedTokenEndpoint(): Promise<string | undefined> {
+		try {
+			return (await this.getOidcConfiguration()).serverMetadata().token_endpoint;
+		} catch (error) {
+			this.logger.warn('OIDC lazy-seed: failed to resolve the token endpoint', {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return undefined;
+		}
+	}
+
+	/** The issuer that inbound bearer tokens must carry, or `undefined` when discovery fails. */
+	async getLazySeedExpectedIssuer(): Promise<string | undefined> {
+		try {
+			return (await this.getOidcConfiguration()).serverMetadata().issuer;
+		} catch (error) {
+			this.logger.warn('OIDC lazy-seed: failed to resolve the expected issuer', {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return undefined;
+		}
+	}
+
+	/** A failing query counts as no opted-in resolvers, so it never blocks a login. */
+	private async findOptedInResolverIds(): Promise<string[]> {
+		try {
+			return await this.resolverRepository.findIdsByOidcSeedSource(OIDC_SEED_SOURCE);
+		} catch (error) {
+			this.logger.warn('OIDC Graph seeding: failed to query opted-in resolvers', {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return [];
+		}
+	}
+
+	/**
+	 * Credentials to seed, each with the resolver to store it under. A credential's
+	 * own resolver takes precedence over its workflow's, as it does at resolution time.
+	 */
+	private async resolveSeedCandidates(resolverIds: string[]): Promise<SeedCandidate[]> {
+		const candidates: SeedCandidate[] = [];
+
+		const bound = await this.credentialsRepository.findResolvableByResolverIds(resolverIds);
+		for (const credential of bound) {
+			if (credential.resolverId) candidates.push({ credential, resolverId: credential.resolverId });
+		}
+
+		const workflowBindings = await this.findWorkflowResolverBindings(resolverIds);
+		const unbound = await this.credentialsRepository.findResolvableByIds([
+			...workflowBindings.keys(),
+		]);
+		for (const credential of unbound) {
+			const resolverId = workflowBindings.get(credential.id);
+			if (resolverId && !credential.resolverId) candidates.push({ credential, resolverId });
+		}
+
+		return candidates;
+	}
+
+	/** Maps each credential used in a workflow bound to one of `resolverIds` to that resolver. */
+	private async findWorkflowResolverBindings(resolverIds: string[]): Promise<Map<string, string>> {
+		const bindings = new Map<string, string>();
+		try {
+			for (const resolverId of resolverIds) {
+				const bound = await this.workflowRepository.findByCredentialResolverId(resolverId);
+				const workflowIds = bound.map(({ id }) => id);
+				const workflows = await this.workflowRepository.findByIds(workflowIds, {
+					fields: ['nodes'],
+				});
+				for (const { nodes } of workflows) {
+					for (const node of nodes ?? []) {
+						for (const { id } of Object.values(node.credentials ?? {})) {
+							// A credential shared by several opted-in workflows is seeded once.
+							if (id && !bindings.has(id)) bindings.set(id, resolverId);
+						}
+					}
+				}
+			}
+		} catch (error) {
+			this.logger.warn(
+				'OIDC Graph auto-seed: failed to load workflow resolver bindings; seeding credential-level bindings only',
+				{ error: error instanceof Error ? error.message : String(error) },
+			);
+		}
+		return bindings;
+	}
+
+	/** Reads each resolver's validation method at most once per login. */
+	private memoizeResolverValidation(): (resolverId: string) => Promise<string | undefined> {
+		const cache = new Map<string, Promise<string | undefined>>();
+		return async (resolverId) => {
+			let validation = cache.get(resolverId);
+			if (!validation) {
+				validation = this.readResolverValidation(resolverId);
+				cache.set(resolverId, validation);
+			}
+			return await validation;
+		};
+	}
+
+	private async readResolverValidation(resolverId: string): Promise<string | undefined> {
+		try {
+			const resolver = await this.resolverRepository.findOneBy({ id: resolverId });
+			if (!resolver) return undefined;
+			const config = jsonParse<unknown>(await this.cipher.decryptV2(resolver.config));
+			return isRecord(config) && typeof config.validation === 'string'
+				? config.validation
+				: undefined;
+		} catch (error) {
+			this.logger.warn(
+				'OIDC Graph auto-seed: failed to read resolver config; using the Graph token as identity',
+				{ resolverId, error: error instanceof Error ? error.message : String(error) },
+			);
+			return undefined;
+		}
 	}
 
 	private async broadcastReloadOIDCConfigurationCommand(): Promise<void> {

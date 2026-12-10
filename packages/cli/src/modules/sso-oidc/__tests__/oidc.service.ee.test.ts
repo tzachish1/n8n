@@ -10,9 +10,13 @@ import { Person, ServiceAccount } from '@n8n/db';
 import type {
 	AuthIdentity,
 	AuthIdentityRepository,
+	CredentialsEntity,
+	CredentialsRepository,
 	SettingsRepository,
 	UserRepository,
 	PersonRepository,
+	WorkflowEntity,
+	WorkflowRepository,
 } from '@n8n/db';
 import { Container } from '@n8n/di';
 import { mock } from 'vitest-mock-extended';
@@ -30,13 +34,17 @@ vi.mock('openid-client', async (importOriginal) => {
 });
 
 import { BadRequestError, ForbiddenError } from '@n8n/errors';
+import type { DynamicCredentialResolver } from '@/modules/dynamic-credentials.ee/database/entities/credential-resolver';
+import type { DynamicCredentialResolverRepository } from '@/modules/dynamic-credentials.ee/database/repositories/credential-resolver.repository';
 import { type ProvisioningService } from '@/modules/provisioning.ee/provisioning.service.ee';
+import type { OauthService } from '@/oauth/oauth.service';
 import { Publisher } from '@n8n/backend-services';
-import type { JwtService, UrlService } from '@n8n/backend-services';
+import type { EventService, JwtService, UrlService } from '@n8n/backend-services';
 import * as ssoHelpers from '@/sso.ee/sso-helpers';
 
 import { OIDC_PREFERENCES_DB_KEY } from '../constants';
 import { OidcService } from '../oidc.service.ee';
+import type { GraphTokenExchanger } from '../services/graph-token-exchanger.service';
 
 describe('OidcService', () => {
 	let oidcService: OidcService;
@@ -52,6 +60,12 @@ describe('OidcService', () => {
 	let authIdentityRepository: AuthIdentityRepository;
 	let outboundHttp: Mocked<OutboundHttp>;
 	let customFetch: Mock;
+	let oauthService: Mocked<OauthService>;
+	let credentialsRepository: Mocked<CredentialsRepository>;
+	let eventService: Mocked<EventService>;
+	let resolverRepository: Mocked<DynamicCredentialResolverRepository>;
+	let workflowRepository: Mocked<WorkflowRepository>;
+	let graphTokenExchanger: Mocked<GraphTokenExchanger>;
 
 	const mockOidcConfig = {
 		clientId: 'test-client-id',
@@ -88,7 +102,7 @@ describe('OidcService', () => {
 
 		settingsRepository = mock<SettingsRepository>();
 		globalConfig = mock<GlobalConfig>({
-			sso: { oidc: { loginEnabled: false } },
+			sso: { oidc: { loginEnabled: false, graphAutoSeedEnabled: false, graphSeedFailOpen: true } },
 		});
 		instanceSettings = mock<InstanceSettings>({
 			isMultiMain: true,
@@ -110,6 +124,12 @@ describe('OidcService', () => {
 		outboundHttp.transport.mockReturnValue(
 			mock<HttpTransport>({ asCustomFetch: () => customFetch }),
 		);
+		oauthService = mock<OauthService>();
+		credentialsRepository = mock<CredentialsRepository>();
+		eventService = mock<EventService>();
+		resolverRepository = mock<DynamicCredentialResolverRepository>();
+		workflowRepository = mock<WorkflowRepository>();
+		graphTokenExchanger = mock<GraphTokenExchanger>();
 		vi.spyOn(ssoHelpers, 'setCurrentAuthenticationMethod').mockImplementation(
 			async () => await Promise.resolve(),
 		);
@@ -127,6 +147,12 @@ describe('OidcService', () => {
 			provisioningService,
 			outboundHttp,
 			personRepository,
+			oauthService,
+			credentialsRepository,
+			eventService,
+			resolverRepository,
+			workflowRepository,
+			graphTokenExchanger,
 		);
 
 		await oidcService.init();
@@ -1002,6 +1028,534 @@ describe('OidcService', () => {
 		});
 	});
 
+	describe('Graph credential seeding on login', () => {
+		const callbackUrl = new URL('https://example.com/callback');
+		const user = Object.assign(new Person(), { id: 'user-id', email: 'john.doe@test.com' });
+		const graphTokens = {
+			access_token: 'graph-access-token',
+			refresh_token: 'graph-refresh-token',
+			expires_in: 3599,
+		};
+		const seededTokenData = {
+			oauthTokenData: {
+				access_token: 'graph-access-token',
+				refresh_token: 'graph-refresh-token',
+				token_type: 'Bearer',
+				expires_in: 3599,
+			},
+		};
+
+		const credential = (overrides: Partial<CredentialsEntity> = {}) =>
+			({
+				id: 'cred-1',
+				name: 'Graph',
+				type: 'microsoftOAuth2Api',
+				data: 'encrypted-blob',
+				isResolvable: true,
+				resolverId: 'resolver-a',
+				...overrides,
+			}) as CredentialsEntity;
+
+		const workflowUsing = (...credentialIds: string[]) =>
+			({
+				nodes: [
+					{
+						name: 'Outlook',
+						credentials: Object.fromEntries(
+							credentialIds.map((id) => [`type-${id}`, { id, name: id }]),
+						),
+					},
+				],
+			}) as unknown as WorkflowEntity;
+
+		const resolverWithValidation = (validation: string) => {
+			resolverRepository.findOneBy.mockResolvedValue({
+				id: 'resolver-a',
+				config: 'encrypted-config',
+			} as DynamicCredentialResolver);
+			vi.mocked(cipher.decryptV2).mockResolvedValue(JSON.stringify({ validation }));
+		};
+
+		const enableSeeding = (overrides: Record<string, unknown> = {}) =>
+			Object.assign(globalConfig.sso.oidc, {
+				graphAutoSeedEnabled: true,
+				graphSeedFailOpen: true,
+				...overrides,
+			});
+
+		const login = async () =>
+			await oidcService.loginUser(
+				callbackUrl,
+				oidcService.generateState().signed,
+				oidcService.generateNonce().signed,
+			);
+
+		const seededWith = (call = 0) => {
+			const [seededCredential, data, identity, resolverId, metadata] =
+				oauthService.saveDynamicCredential.mock.calls[call];
+			return { seededCredential, data, identity, resolverId, metadata };
+		};
+
+		const expectNoGraphEvents = () =>
+			expect(eventService.emit).not.toHaveBeenCalledWith(
+				expect.stringMatching(/^oidc-graph-token-/),
+				expect.anything(),
+			);
+
+		beforeEach(() => {
+			// init() loads the empty default when the settings row is absent.
+			// A configured instance carries the saved client credentials.
+			const svc = oidcService as unknown as { oidcConfig: Record<string, unknown> };
+			svc.oidcConfig = {
+				...svc.oidcConfig,
+				clientId: mockOidcConfig.clientId,
+				clientSecret: mockOidcConfig.clientSecret,
+			};
+			oidcService.verifyState = vi.fn().mockReturnValue('valid-state');
+			oidcService.verifyNonce = vi.fn().mockReturnValue('valid-nonce');
+			// @ts-expect-error - getOidcConfiguration is private and only accessible within class 'OidcService'
+			oidcService.getOidcConfiguration = vi.fn().mockResolvedValue(configurationWithUserInfo);
+			// @ts-expect-error - applySsoProvisioning is private and only accessible within class 'OidcService'
+			oidcService.applySsoProvisioning = vi.fn().mockResolvedValue(undefined);
+			authIdentityRepository.findOne = vi.fn().mockResolvedValue({ user });
+			vi.mocked(client.authorizationCodeGrant).mockResolvedValue({
+				access_token: 'user-api-access-token',
+				token_type: 'bearer',
+				claims: () => ({ sub: 'valid-subject' }),
+			} as unknown as client.TokenEndpointResponse & client.TokenEndpointResponseHelpers);
+			vi.mocked(client.fetchUserInfo).mockResolvedValue({
+				sub: 'valid-subject',
+				email: 'john.doe@test.com',
+				email_verified: true,
+			});
+
+			resolverRepository.findIdsByOidcSeedSource.mockResolvedValue(['resolver-a']);
+			credentialsRepository.findResolvableByResolverIds.mockResolvedValue([credential()]);
+			credentialsRepository.findResolvableByIds.mockResolvedValue([]);
+			workflowRepository.findByCredentialResolverId.mockResolvedValue([]);
+			workflowRepository.findByIds.mockResolvedValue([]);
+			graphTokenExchanger.exchange.mockResolvedValue(graphTokens);
+			oauthService.saveDynamicCredential.mockResolvedValue(undefined);
+		});
+
+		it('does nothing when auto-seed is disabled', async () => {
+			await expect(login()).resolves.toMatchObject({ user });
+
+			expect(resolverRepository.findIdsByOidcSeedSource).not.toHaveBeenCalled();
+			expect(graphTokenExchanger.exchange).not.toHaveBeenCalled();
+			expect(oauthService.saveDynamicCredential).not.toHaveBeenCalled();
+			expectNoGraphEvents();
+		});
+
+		it('exchanges the login access token and seeds the Graph token into opted-in credentials', async () => {
+			enableSeeding();
+
+			await expect(login()).resolves.toMatchObject({ user });
+
+			expect(resolverRepository.findIdsByOidcSeedSource).toHaveBeenCalledWith('oidc');
+			expect(graphTokenExchanger.exchange).toHaveBeenCalledWith({
+				userId: 'user-id',
+				clientId: 'test-client-id',
+				clientSecret: 'test-client-secret',
+				userAccessToken: 'user-api-access-token',
+				resolveTokenEndpoint: expect.any(Function),
+			});
+			expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(1);
+			const { seededCredential, data, identity, resolverId, metadata } = seededWith();
+			expect(seededCredential).toEqual(credential());
+			expect(data).toEqual(seededTokenData);
+			expect(identity).toBe('graph-access-token');
+			expect(resolverId).toBe('resolver-a');
+			expect(metadata).toEqual({
+				source: 'oidc-self-seed',
+				enrolledAt: expect.any(Number),
+				userId: 'user-id',
+			});
+			expect(eventService.emit).toHaveBeenCalledWith('oidc-graph-token-captured', {
+				userId: 'user-id',
+				resolverId: 'resolver-a',
+				credentialId: 'cred-1',
+				credentialType: 'microsoftOAuth2Api',
+			});
+		});
+
+		it('resolves the OBO token endpoint from OIDC discovery', async () => {
+			enableSeeding();
+			// @ts-expect-error - getOidcConfiguration is private and only accessible within class 'OidcService'
+			oidcService.getOidcConfiguration = vi.fn().mockResolvedValue(
+				new client.Configuration(
+					{
+						issuer: 'https://example.com',
+						userinfo_endpoint: 'https://example.com/userinfo',
+						token_endpoint: 'https://example.com/token',
+					},
+					mockOidcConfig.clientId,
+				),
+			);
+
+			await login();
+
+			const [{ resolveTokenEndpoint }] = graphTokenExchanger.exchange.mock.calls[0];
+			await expect(resolveTokenEndpoint()).resolves.toBe('https://example.com/token');
+		});
+
+		it('seeds after linking an existing account by email', async () => {
+			enableSeeding();
+			authIdentityRepository.findOne = vi.fn().mockResolvedValue(null);
+			personRepository.findByEmailWithAuthIdentities = vi.fn().mockResolvedValue(user);
+			authIdentityRepository.create = vi.fn().mockReturnValue({});
+			authIdentityRepository.save = vi.fn().mockResolvedValue({});
+
+			await login();
+
+			expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(1);
+			expect(seededWith().metadata).toMatchObject({ userId: 'user-id' });
+		});
+
+		it('skips with no_resolvers_configured when no resolver opted in', async () => {
+			enableSeeding();
+			resolverRepository.findIdsByOidcSeedSource.mockResolvedValue([]);
+
+			await login();
+
+			expect(eventService.emit).toHaveBeenCalledWith('oidc-graph-token-skipped', {
+				userId: 'user-id',
+				reason: 'no_resolvers_configured',
+			});
+			expect(graphTokenExchanger.exchange).not.toHaveBeenCalled();
+		});
+
+		it('treats a failing resolver query as no opted-in resolvers', async () => {
+			enableSeeding();
+			resolverRepository.findIdsByOidcSeedSource.mockRejectedValue(new Error('table unavailable'));
+
+			await expect(login()).resolves.toMatchObject({ user });
+
+			expect(logger.warn).toHaveBeenCalledWith(
+				expect.stringContaining('failed to query opted-in resolvers'),
+				{ error: 'table unavailable' },
+			);
+			expect(eventService.emit).toHaveBeenCalledWith('oidc-graph-token-skipped', {
+				userId: 'user-id',
+				reason: 'no_resolvers_configured',
+			});
+		});
+
+		it('skips with no_user_access_token when the login returned no access token', async () => {
+			enableSeeding();
+			vi.mocked(client.authorizationCodeGrant).mockResolvedValue({
+				token_type: 'bearer',
+				claims: () => ({ sub: 'valid-subject' }),
+			} as unknown as client.TokenEndpointResponse & client.TokenEndpointResponseHelpers);
+
+			await login();
+
+			expect(eventService.emit).toHaveBeenCalledWith('oidc-graph-token-skipped', {
+				userId: 'user-id',
+				reason: 'no_user_access_token',
+			});
+			expect(graphTokenExchanger.exchange).not.toHaveBeenCalled();
+		});
+
+		it('stops without seeding when the exchange failed open', async () => {
+			enableSeeding();
+			graphTokenExchanger.exchange.mockResolvedValue(null);
+
+			await expect(login()).resolves.toMatchObject({ user });
+
+			expect(credentialsRepository.findResolvableByResolverIds).not.toHaveBeenCalled();
+			expect(oauthService.saveDynamicCredential).not.toHaveBeenCalled();
+		});
+
+		it('blocks the login when the exchange fails closed', async () => {
+			enableSeeding({ graphSeedFailOpen: false });
+			graphTokenExchanger.exchange.mockRejectedValue(
+				new Error('OBO exchange failed: invalid_client'),
+			);
+
+			await expect(login()).rejects.toThrow('OBO exchange failed: invalid_client');
+		});
+
+		it('skips with no_refresh_token when the OBO response has no refresh token', async () => {
+			enableSeeding();
+			graphTokenExchanger.exchange.mockResolvedValue({ ...graphTokens, refresh_token: undefined });
+
+			await login();
+
+			expect(eventService.emit).toHaveBeenCalledWith('oidc-graph-token-skipped', {
+				userId: 'user-id',
+				reason: 'no_refresh_token',
+			});
+			expect(credentialsRepository.findResolvableByResolverIds).not.toHaveBeenCalled();
+			expect(oauthService.saveDynamicCredential).not.toHaveBeenCalled();
+		});
+
+		describe('resolver identity', () => {
+			it('passes the login access token as identity to JWT-claim resolvers', async () => {
+				enableSeeding();
+				resolverWithValidation('oauth2-jwt-claim');
+
+				await login();
+
+				const { data, identity } = seededWith();
+				expect(identity).toBe('user-api-access-token');
+				expect(data).toEqual(seededTokenData);
+			});
+
+			it('passes the Graph token as identity to other resolvers', async () => {
+				enableSeeding();
+				resolverWithValidation('oauth2-userinfo');
+
+				await login();
+
+				expect(seededWith().identity).toBe('graph-access-token');
+			});
+
+			it('falls back to the Graph token when the resolver config cannot be read', async () => {
+				enableSeeding();
+				resolverRepository.findOneBy.mockRejectedValue(new Error('table unavailable'));
+
+				await login();
+
+				expect(seededWith().identity).toBe('graph-access-token');
+				expect(logger.warn).toHaveBeenCalledWith(
+					expect.stringContaining('failed to read resolver config'),
+					expect.objectContaining({ resolverId: 'resolver-a' }),
+				);
+			});
+
+			it('reads each resolver config once per login', async () => {
+				enableSeeding();
+				resolverWithValidation('oauth2-jwt-claim');
+				credentialsRepository.findResolvableByResolverIds.mockResolvedValue([
+					credential({ id: 'cred-a' }),
+					credential({ id: 'cred-b' }),
+				]);
+
+				await login();
+
+				expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(2);
+				expect(resolverRepository.findOneBy).toHaveBeenCalledTimes(1);
+				expect(cipher.decryptV2).toHaveBeenCalledTimes(1);
+			});
+		});
+
+		describe('candidate discovery', () => {
+			it('seeds every credential bound to an opted-in resolver', async () => {
+				enableSeeding();
+				resolverRepository.findIdsByOidcSeedSource.mockResolvedValue(['resolver-a', 'resolver-b']);
+				credentialsRepository.findResolvableByResolverIds.mockResolvedValue([
+					credential({ id: 'cred-a', resolverId: 'resolver-a' }),
+					credential({ id: 'cred-b', resolverId: 'resolver-b', type: 'microsoftOutlookOAuth2Api' }),
+				]);
+
+				await login();
+
+				expect(credentialsRepository.findResolvableByResolverIds).toHaveBeenCalledWith([
+					'resolver-a',
+					'resolver-b',
+				]);
+				expect(eventService.emit).toHaveBeenCalledWith(
+					'oidc-graph-token-captured',
+					expect.objectContaining({ credentialId: 'cred-a', resolverId: 'resolver-a' }),
+				);
+				expect(eventService.emit).toHaveBeenCalledWith(
+					'oidc-graph-token-captured',
+					expect.objectContaining({
+						credentialId: 'cred-b',
+						resolverId: 'resolver-b',
+						credentialType: 'microsoftOutlookOAuth2Api',
+					}),
+				);
+			});
+
+			it('seeds credentials used by workflows bound to an opted-in resolver', async () => {
+				enableSeeding();
+				credentialsRepository.findResolvableByResolverIds.mockResolvedValue([]);
+				workflowRepository.findByCredentialResolverId.mockResolvedValue([
+					{ id: 'wf-1', name: 'Mail' },
+				]);
+				workflowRepository.findByIds.mockResolvedValue([workflowUsing('cred-wf')]);
+				credentialsRepository.findResolvableByIds.mockResolvedValue([
+					credential({ id: 'cred-wf', resolverId: null }),
+				]);
+
+				await login();
+
+				expect(workflowRepository.findByCredentialResolverId).toHaveBeenCalledWith('resolver-a');
+				expect(workflowRepository.findByIds).toHaveBeenCalledWith(['wf-1'], { fields: ['nodes'] });
+				expect(credentialsRepository.findResolvableByIds).toHaveBeenCalledWith(['cred-wf']);
+				expect(seededWith().resolverId).toBe('resolver-a');
+			});
+
+			it("seeds a credential reachable both ways once, under the credential's own resolver", async () => {
+				enableSeeding();
+				resolverRepository.findIdsByOidcSeedSource.mockResolvedValue([
+					'resolver-cred',
+					'resolver-wf',
+				]);
+				const dual = credential({ id: 'cred-dual', resolverId: 'resolver-cred' });
+				credentialsRepository.findResolvableByResolverIds.mockResolvedValue([dual]);
+				workflowRepository.findByCredentialResolverId.mockImplementation(async (resolverId) =>
+					resolverId === 'resolver-wf' ? [{ id: 'wf-1', name: 'Mail' }] : [],
+				);
+				workflowRepository.findByIds.mockResolvedValue([workflowUsing('cred-dual')]);
+				credentialsRepository.findResolvableByIds.mockResolvedValue([dual]);
+
+				await login();
+
+				expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(1);
+				expect(seededWith().resolverId).toBe('resolver-cred');
+			});
+
+			it('skips workflow-discovered credentials bound to a resolver that did not opt in', async () => {
+				enableSeeding();
+				credentialsRepository.findResolvableByResolverIds.mockResolvedValue([]);
+				workflowRepository.findByCredentialResolverId.mockResolvedValue([
+					{ id: 'wf-1', name: 'Mail' },
+				]);
+				workflowRepository.findByIds.mockResolvedValue([workflowUsing('cred-other')]);
+				credentialsRepository.findResolvableByIds.mockResolvedValue([
+					credential({ id: 'cred-other', resolverId: 'resolver-not-opted-in' }),
+				]);
+
+				await login();
+
+				expect(oauthService.saveDynamicCredential).not.toHaveBeenCalled();
+			});
+
+			it('ignores workflow nodes without credentials', async () => {
+				enableSeeding();
+				credentialsRepository.findResolvableByResolverIds.mockResolvedValue([]);
+				workflowRepository.findByCredentialResolverId.mockResolvedValue([
+					{ id: 'wf-1', name: 'Mail' },
+				]);
+				workflowRepository.findByIds.mockResolvedValue([
+					{ nodes: [{ name: 'Set' }] } as unknown as WorkflowEntity,
+					{ nodes: [] } as unknown as WorkflowEntity,
+				]);
+
+				await login();
+
+				expect(credentialsRepository.findResolvableByIds).toHaveBeenCalledWith([]);
+				expect(oauthService.saveDynamicCredential).not.toHaveBeenCalled();
+			});
+
+			it('still seeds credential-level bindings when the workflow lookup fails', async () => {
+				enableSeeding();
+				workflowRepository.findByCredentialResolverId.mockRejectedValue(
+					new Error('workflow table down'),
+				);
+
+				await login();
+
+				expect(logger.warn).toHaveBeenCalledWith(
+					expect.stringContaining('failed to load workflow resolver bindings'),
+					{ error: 'workflow table down' },
+				);
+				expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(1);
+			});
+
+			it('emits seed-failed and keeps the login when the candidate lookup fails open', async () => {
+				enableSeeding();
+				resolverRepository.findIdsByOidcSeedSource.mockResolvedValue(['resolver-a', 'resolver-b']);
+				credentialsRepository.findResolvableByResolverIds.mockRejectedValue(new Error('db down'));
+
+				await expect(login()).resolves.toMatchObject({ user });
+
+				expect(eventService.emit).toHaveBeenCalledWith('oidc-graph-token-seed-failed', {
+					userId: 'user-id',
+					resolverId: 'resolver-a,resolver-b',
+					errorMessage: 'db down',
+				});
+			});
+
+			it('blocks the login when the candidate lookup fails closed', async () => {
+				enableSeeding({ graphSeedFailOpen: false });
+				credentialsRepository.findResolvableByResolverIds.mockRejectedValue(new Error('db down'));
+
+				await expect(login()).rejects.toThrow('db down');
+			});
+		});
+
+		describe('per-credential failures', () => {
+			it('continues with the next credential when failing open', async () => {
+				enableSeeding();
+				credentialsRepository.findResolvableByResolverIds.mockResolvedValue([
+					credential({ id: 'cred-fail' }),
+					credential({ id: 'cred-ok' }),
+				]);
+				oauthService.saveDynamicCredential
+					.mockRejectedValueOnce(new Error('resolver unavailable'))
+					.mockResolvedValueOnce(undefined);
+
+				await expect(login()).resolves.toMatchObject({ user });
+
+				expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(2);
+				expect(eventService.emit).toHaveBeenCalledWith('oidc-graph-token-seed-failed', {
+					userId: 'user-id',
+					resolverId: 'resolver-a',
+					credentialId: 'cred-fail',
+					errorMessage: 'resolver unavailable',
+				});
+				expect(eventService.emit).toHaveBeenCalledWith(
+					'oidc-graph-token-captured',
+					expect.objectContaining({ credentialId: 'cred-ok' }),
+				);
+			});
+
+			it('blocks the login when failing closed', async () => {
+				enableSeeding({ graphSeedFailOpen: false });
+				oauthService.saveDynamicCredential.mockRejectedValue(new Error('storage unavailable'));
+
+				await expect(login()).rejects.toThrow('storage unavailable');
+
+				expect(eventService.emit).toHaveBeenCalledWith(
+					'oidc-graph-token-seed-failed',
+					expect.objectContaining({ credentialId: 'cred-1' }),
+				);
+			});
+		});
+
+		it('does not seed from the test login callback', async () => {
+			enableSeeding();
+			oidcService.verifyState = vi.fn().mockReturnValue({ state: 'valid-state' });
+			// @ts-expect-error - createProxyAwareConfiguration is private and only accessible within class 'OidcService'
+			oidcService.createProxyAwareConfiguration = vi
+				.fn()
+				.mockResolvedValue(configurationWithUserInfo);
+
+			const result = await oidcService.processTestCallback(callbackUrl, 'state', 'nonce');
+
+			expect(result.claims).toEqual({ sub: 'valid-subject' });
+			expect(graphTokenExchanger.exchange).not.toHaveBeenCalled();
+			expect(oauthService.saveDynamicCredential).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('isEmailVerifiedForLinking', () => {
+		const setEmailVerifiedRequired = (emailVerifiedRequired: boolean) => {
+			const svc = oidcService as unknown as { oidcConfig: Record<string, unknown> };
+			svc.oidcConfig = { ...svc.oidcConfig, emailVerifiedRequired };
+		};
+
+		it.each([true, 'true', undefined])('accepts %s by default', (value) => {
+			setEmailVerifiedRequired(false);
+			expect(oidcService.isEmailVerifiedForLinking(value)).toBe(true);
+		});
+
+		it.each([false, 'false'])('rejects an explicit %s', (value) => {
+			setEmailVerifiedRequired(false);
+			expect(oidcService.isEmailVerifiedForLinking(value)).toBe(false);
+		});
+
+		it('rejects an absent claim when verification is required', () => {
+			setEmailVerifiedRequired(true);
+			expect(oidcService.isEmailVerifiedForLinking(undefined)).toBe(false);
+			expect(oidcService.isEmailVerifiedForLinking(true)).toBe(true);
+		});
+	});
+
 	describe('login flow requires OIDC to be the active, enabled method', () => {
 		const login = async () =>
 			await oidcService.loginUser(
@@ -1440,6 +1994,12 @@ describe('OidcService', () => {
 				provisioningService,
 				realOutboundHttp,
 				personRepository,
+				oauthService,
+				credentialsRepository,
+				eventService,
+				resolverRepository,
+				workflowRepository,
+				graphTokenExchanger,
 			);
 		});
 

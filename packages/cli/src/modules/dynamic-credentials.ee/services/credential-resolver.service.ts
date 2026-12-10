@@ -27,6 +27,7 @@ export interface CreateResolverParams {
 	name: string;
 	type: string;
 	config: CredentialResolverConfiguration;
+	oidcSeedSource?: string | null;
 	user: User;
 }
 
@@ -35,6 +36,8 @@ export interface UpdateResolverParams {
 	type?: string;
 	config?: CredentialResolverConfiguration;
 	clearCredentials?: boolean;
+	/** `undefined` leaves the stored value untouched; `null` clears it. */
+	oidcSeedSource?: string | null;
 	user: User;
 }
 
@@ -76,6 +79,7 @@ export class DynamicCredentialResolverService {
 			name: params.name,
 			type: params.type,
 			config: encryptedConfig,
+			oidcSeedSource: params.oidcSeedSource ?? null,
 		});
 
 		const saved = await this.repository.save(resolver);
@@ -164,6 +168,10 @@ export class DynamicCredentialResolverService {
 
 		if (params.name !== undefined) {
 			existing.name = params.name;
+		}
+
+		if (params.oidcSeedSource !== undefined) {
+			existing.oidcSeedSource = params.oidcSeedSource;
 		}
 
 		if (params.clearCredentials === true) {

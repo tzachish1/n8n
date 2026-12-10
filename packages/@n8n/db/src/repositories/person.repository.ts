@@ -12,8 +12,8 @@ import {
 	UserRepository,
 } from './user.repository';
 import { GLOBAL_OWNER_ROLE } from '../constants';
-import { Person, Project, ProjectRelation, type User } from '../entities';
-import type { IPersonalizationSurveyAnswers } from '../entities/types-db';
+import { AuthIdentity, Person, Project, ProjectRelation, type User } from '../entities';
+import type { AuthProviderType, IPersonalizationSurveyAnswers } from '../entities/types-db';
 import { type OperationContext, TransactionRunner } from '../services/transaction';
 import { isUniqueConstraintError } from '../utils/is-unique-constraint-error';
 
@@ -145,6 +145,19 @@ export class PersonRepository {
 		// TODO: use a transactions
 		// This is blocked by TypeORM having concurrency issues with transactions
 		return await createInner(this.table.manager);
+	}
+
+	/** Creates a person, their personal project and an external-provider identity atomically. */
+	async createPersonWithProjectAndAuthIdentity(
+		person: DeepPartial<Person>,
+		identity: { providerId: string; providerType: AuthProviderType },
+		ctx: OperationContext = {},
+	): Promise<Person> {
+		return await this.table.runInTransaction(ctx, async (manager) => {
+			const { user } = await this.createPersonWithProject(person, manager);
+			await manager.save(manager.create(AuthIdentity, { ...identity, userId: user.id }));
+			return user;
+		});
 	}
 
 	/** With the role and the auth identities, which login and SSO checks read. */

@@ -1,3 +1,5 @@
+import type { OidcSeedSource } from '@n8n/api-types';
+
 export const OIDC_PREFERENCES_DB_KEY = 'features.oidc';
 export const OIDC_LOGIN_ENABLED = 'sso.oidc.loginEnabled';
 export const OIDC_CLIENT_SECRET_REDACTED_VALUE =
@@ -22,3 +24,6 @@ export const OIDC_ID_TOKEN_PURPOSE = 'oidc-id-token';
  * sign-out degrades to a local (n8n-only) logout.
  */
 export const OIDC_ID_TOKEN_COOKIE_MAX_BYTES = 3800;
+
+/** `oidcSeedSource` of a credential resolver that opted in to OIDC Graph seeding. */
+export const OIDC_SEED_SOURCE: OidcSeedSource = 'oidc';

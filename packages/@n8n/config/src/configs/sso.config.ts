@@ -16,6 +16,46 @@ class OidcConfig {
 	/** Whether OIDC-based single sign-on is enabled. */
 	@Env('N8N_SSO_OIDC_LOGIN_ENABLED')
 	loginEnabled: boolean = false;
+
+	/**
+	 * Space-separated `scope` for the Microsoft On-Behalf-Of (OBO) exchange that seeds
+	 * Graph credentials. Empty means `https://graph.microsoft.com/.default` (the
+	 * admin-consented set); `offline_access` is appended automatically. Sent only on
+	 * the server-side OBO request, never on the OIDC authorization URL, so it cannot
+	 * collide with the provisioning scope.
+	 */
+	@Env('N8N_SSO_OIDC_GRAPH_SCOPES')
+	graphScopes: string = '';
+
+	/** Whether a successful OIDC login seeds opted-in Graph credentials via OBO. */
+	@Env('N8N_SSO_OIDC_GRAPH_AUTO_SEED_ENABLED')
+	graphAutoSeedEnabled: boolean = false;
+
+	/**
+	 * Whether OBO and seed failures are logged without blocking login. Keep `true` in
+	 * production so a resolver outage cannot lock users out of n8n.
+	 */
+	@Env('N8N_SSO_OIDC_GRAPH_SEED_FAIL_OPEN')
+	graphSeedFailOpen: boolean = true;
+
+	/**
+	 * Whether a resolver miss for a webhook bearer triggers an OBO exchange and seed
+	 * before resolution is retried once. Widens who can mint Graph tokens from OIDC
+	 * users to any caller with a valid bearer for the n8n app registration.
+	 */
+	@Env('N8N_SSO_OIDC_GRAPH_LAZY_SEED_ENABLED')
+	graphLazySeedEnabled: boolean = false;
+
+	/** Whether a lazy seed for an unknown subject provisions an n8n user just in time. */
+	@Env('N8N_SSO_OIDC_GRAPH_LAZY_SEED_PROVISION_USER')
+	graphLazySeedProvisionUser: boolean = true;
+
+	/**
+	 * How long (ms) a failed lazy seed for a `(subject, credentialId)` pair
+	 * short-circuits retries, so a misbehaving caller cannot hammer the IdP.
+	 */
+	@Env('N8N_SSO_OIDC_GRAPH_LAZY_SEED_NEGATIVE_CACHE_TTL_MS')
+	graphLazySeedNegativeCacheTtlMs: number = 60_000;
 }
 
 @Config

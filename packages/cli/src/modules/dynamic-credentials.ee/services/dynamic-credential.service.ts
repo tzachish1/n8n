@@ -1,6 +1,11 @@
 import { Logger } from '@n8n/backend-common';
 import { AuthenticatedRequest } from '@n8n/db';
-import { CredentialResolverDataNotFoundError, CredentialResolverError } from '@n8n/decorators';
+import {
+	CredentialResolverDataNotFoundError,
+	CredentialResolverError,
+	type CredentialResolverHandle,
+	type ICredentialResolver,
+} from '@n8n/decorators';
 import { Service } from '@n8n/di';
 import type { NextFunction, Response } from 'express';
 import { Cipher } from 'n8n-core';
@@ -13,6 +18,7 @@ import type {
 import { jsonParse, toCredentialContext } from 'n8n-workflow';
 
 import { DynamicCredentialsProxy } from '@/credentials/dynamic-credentials-proxy';
+import type { ILazySeedProvider } from '@/credentials/lazy-seed-provider.interface';
 import { LoadNodesAndCredentials } from '@/load-nodes-and-credentials';
 import { StaticAuthService } from '@/services/static-auth-service';
 
@@ -20,6 +26,7 @@ import { carriesN8nIdentity } from '../credential-resolvers/identifiers/n8n-iden
 import { DynamicCredentialResolverRegistry } from './credential-resolver-registry.service';
 import { ResolverConfigExpressionService } from './resolver-config-expression.service';
 import { extractSharedFields } from './shared-fields';
+import { fingerprintIdentity } from '../utils/identity-fingerprint';
 import type {
 	CredentialResolutionResult,
 	CredentialResolveMetadata,
@@ -40,6 +47,9 @@ import { N8nIdentityNotSupportedError } from '../errors/n8n-identity-not-support
  */
 @Service()
 export class DynamicCredentialService implements ICredentialResolutionProvider {
+	/** Optional seam registered by the SSO OIDC module; unset keeps upstream miss behaviour. */
+	private lazySeedProvider?: ILazySeedProvider;
+
 	constructor(
 		private readonly dynamicCredentialConfig: DynamicCredentialsConfig,
 		private readonly resolverRegistry: DynamicCredentialResolverRegistry,
@@ -50,6 +60,10 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 		private readonly expressionService: ResolverConfigExpressionService,
 		private readonly dynamicCredentialsProxy: DynamicCredentialsProxy,
 	) {}
+
+	setLazySeedProvider(provider: ILazySeedProvider | undefined) {
+		this.lazySeedProvider = provider;
+	}
 
 	/**
 	 * Resolves credentials dynamically if configured, otherwise returns static data.
@@ -141,8 +155,9 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 			};
 
 			// Attempt dynamic resolution
-			const dynamicData = await resolver.getSecret(
-				credentialsResolveMetadata.id,
+			const dynamicData = await this.invokeResolverWithLazySeed(
+				resolver,
+				credentialsResolveMetadata,
 				credentialContext,
 				handle,
 				executionId,
@@ -152,7 +167,7 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 				credentialId: credentialsResolveMetadata.id,
 				resolverId,
 				resolverSource: credentialsResolveMetadata.resolverId ? 'credential' : 'workflow',
-				identity: credentialContext.identity,
+				identityFingerprint: fingerprintIdentity(credentialContext.identity),
 			});
 
 			// Remove shared fields from dynamic data to avoid conflicts
@@ -235,6 +250,63 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 			return userId ? { status: 'bound', userId } : { status: 'unresolved' };
 		} catch {
 			return { status: 'unresolved' };
+		}
+	}
+
+	/**
+	 * Calls `getSecret`, and on `CredentialResolverDataNotFoundError` lets the registered
+	 * lazy-seed provider seed once before retrying exactly once. Every other path
+	 * rethrows the original miss, so a misbehaving provider cannot loop the resolver.
+	 */
+	private async invokeResolverWithLazySeed(
+		resolver: ICredentialResolver,
+		credentialsResolveMetadata: CredentialResolveMetadata,
+		credentialContext: ICredentialContext,
+		handle: CredentialResolverHandle,
+		executionId?: string,
+	): Promise<ICredentialDataDecryptedObject> {
+		const invoke = async () =>
+			await resolver.getSecret(
+				credentialsResolveMetadata.id,
+				credentialContext,
+				handle,
+				executionId,
+			);
+
+		try {
+			return await invoke();
+		} catch (error) {
+			if (!(error instanceof CredentialResolverDataNotFoundError)) throw error;
+
+			const provider = this.lazySeedProvider;
+			if (!provider) throw error;
+
+			const request = {
+				context: credentialContext,
+				credentialsResolveMetadata,
+				resolverId: handle.resolverId,
+			};
+			if (!provider.isEnabled() || !provider.isCandidate(request)) throw error;
+
+			let seedResult;
+			try {
+				seedResult = await provider.tryLazySeed(request);
+			} catch (seedError) {
+				this.logger.warn('Lazy-seed provider threw; surfacing original resolver miss', {
+					credentialId: credentialsResolveMetadata.id,
+					resolverId: handle.resolverId,
+					error: seedError instanceof Error ? seedError.message : String(seedError),
+				});
+				throw error;
+			}
+
+			if (!seedResult.seeded) throw error;
+
+			this.logger.debug('Lazy-seed succeeded; retrying resolver once', {
+				credentialId: credentialsResolveMetadata.id,
+				resolverId: handle.resolverId,
+			});
+			return await invoke();
 		}
 	}
 

@@ -17,6 +17,10 @@ import {
 	OAuth2TokenIntrospectionIdentifier,
 } from './identifiers/oauth2-introspection-identifier';
 import {
+	OAuth2JwtClaimIdentifier,
+	OAuth2JwtClaimOptionsSchema,
+} from './identifiers/oauth2-jwt-claim-identifier';
+import {
 	OAuth2UserInfoIdentifier,
 	OAuth2UserInfoOptionsSchema,
 } from './identifiers/oauth2-userinfo-identifier';
@@ -25,6 +29,7 @@ import { DynamicCredentialEntryStorage } from './storage/dynamic-credential-entr
 const OAuthCredentialResolverOptionsSchema = z.discriminatedUnion('validation', [
 	OAuth2IntrospectionOptionsSchema,
 	OAuth2UserInfoOptionsSchema,
+	OAuth2JwtClaimOptionsSchema,
 ]);
 
 type OAuthCredentialResolverOptions = z.infer<typeof OAuthCredentialResolverOptionsSchema>;
@@ -41,6 +46,7 @@ export class OAuthCredentialResolver implements ICredentialResolver {
 		private readonly logger: Logger,
 		private readonly oAuth2TokenIntrospectionIdentifier: OAuth2TokenIntrospectionIdentifier,
 		private readonly oAuth2UserInfoIdentifier: OAuth2UserInfoIdentifier,
+		private readonly oAuth2JwtClaimIdentifier: OAuth2JwtClaimIdentifier,
 		private readonly storage: DynamicCredentialEntryStorage,
 		private readonly cipher: Cipher,
 	) {}
@@ -73,6 +79,12 @@ export class OAuthCredentialResolver implements ICredentialResolver {
 						name: 'OAuth2 UserInfo Endpoint',
 						value: 'oauth2-userinfo',
 						description: 'Validate token via OAuth2 UserInfo Endpoint',
+					},
+					{
+						name: 'JWT Claim (Local Verification)',
+						value: 'oauth2-jwt-claim',
+						description:
+							'Verify the JWT signature against the JWKS from the metadata document and read the subject claim locally. For API-audience tokens the provider rejects at UserInfo and cannot introspect. Requires an expected audience.',
 					},
 				],
 				default: 'oauth2-introspection',
@@ -220,9 +232,11 @@ export class OAuthCredentialResolver implements ICredentialResolver {
 		const parsedOptions = await this.parseOptions(options);
 		if (parsedOptions.validation === 'oauth2-introspection') {
 			return [this.oAuth2TokenIntrospectionIdentifier, parsedOptions];
-		} else {
-			return [this.oAuth2UserInfoIdentifier, parsedOptions];
 		}
+		if (parsedOptions.validation === 'oauth2-jwt-claim') {
+			return [this.oAuth2JwtClaimIdentifier, parsedOptions];
+		}
+		return [this.oAuth2UserInfoIdentifier, parsedOptions];
 	}
 
 	private async resolveIdentifier(
