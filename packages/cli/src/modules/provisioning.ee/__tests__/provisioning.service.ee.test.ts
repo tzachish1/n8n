@@ -4,7 +4,6 @@ import type { EventService, Publisher } from '@n8n/backend-services';
 import { type GlobalConfig } from '@n8n/config';
 import {
 	type Person,
-	type User,
 	type UserRepository,
 	type SettingsRepository,
 	type RoleRepository,
@@ -136,6 +135,30 @@ describe('ProvisioningService', () => {
 			expect(config).toEqual(provisioningConfigDto);
 		});
 
+		it('should fill fields missing from an older database row with the environment configuration', async () => {
+			globalConfig.sso.provisioning = provisioningConfigDto;
+			const olderRow = {
+				scopesProvisionInstanceRole: true,
+				scopesProvisionProjectRoles: false,
+				scopesName: 'older_scope',
+				scopesInstanceRoleClaimName: 'roles',
+				scopesProjectsRolesClaimName: 'n8n_projects',
+			};
+			settingsRepository.findByKey.mockResolvedValue({
+				key: PROVISIONING_PREFERENCES_DB_KEY,
+				value: JSON.stringify(olderRow),
+				loadOnStartup: true,
+			});
+
+			const config = await provisioningService.loadConfigurationFromDatabase();
+
+			expect(config).toEqual({
+				...olderRow,
+				scopesUseExpressionMapping: provisioningConfigDto.scopesUseExpressionMapping,
+			});
+			expect(logger.warn).not.toHaveBeenCalled();
+		});
+
 		it('should return undefined if the provisioning config is not found in the database', async () => {
 			settingsRepository.findByKey.mockResolvedValue(null);
 
@@ -200,7 +223,7 @@ describe('ProvisioningService', () => {
 		});
 
 		it('should do nothing if the role claim is not a string', async () => {
-			const user = mock<User>({ role: { slug: 'global:member' } });
+			const user = mock<Person>({ role: { slug: 'global:member' } });
 			const roleSlug = 123;
 
 			await provisioningService.provisionInstanceRoleForUser(user, roleSlug);
@@ -213,7 +236,7 @@ describe('ProvisioningService', () => {
 		});
 
 		it('should do nothing if the role matching the claim is not found', async () => {
-			const user = mock<User>({ role: { slug: 'global:member' } });
+			const user = mock<Person>({ role: { slug: 'global:member' } });
 			const roleSlug = 'global:invalid';
 
 			roleRepository.findOne.mockResolvedValue(null);
@@ -228,7 +251,7 @@ describe('ProvisioningService', () => {
 		});
 
 		it('should do nothing if the user is the last owner', async () => {
-			const user = mock<User>({ role: { slug: 'global:owner' } });
+			const user = mock<Person>({ role: { slug: 'global:owner' } });
 			const roleSlug = 'global:member';
 
 			userRepository.count.mockResolvedValue(0);
@@ -246,7 +269,7 @@ describe('ProvisioningService', () => {
 		});
 
 		it('should allow a user to change from an owner role to a non-owner role, if there are other owners', async () => {
-			const user = mock<User>({ role: { slug: 'global:owner' } });
+			const user = mock<Person>({ role: { slug: 'global:owner' } });
 			const roleSlug = 'global:member';
 			userRepository.count.mockResolvedValue(1);
 			roleRepository.findOne.mockResolvedValue(
@@ -260,7 +283,7 @@ describe('ProvisioningService', () => {
 		});
 
 		it('should provision the instance role for the user', async () => {
-			const user = mock<User>({ role: { slug: 'global:member' } });
+			const user = mock<Person>({ role: { slug: 'global:member' } });
 			const roleSlug = 'global:admin';
 			roleRepository.findOne.mockResolvedValue(
 				mock<Role>({ slug: 'global:admin', roleType: 'global' }),
@@ -271,8 +294,26 @@ describe('ProvisioningService', () => {
 			expect(userService.changeUserRole).toHaveBeenCalledWith(user, { newRoleName: roleSlug });
 		});
 
+		it('should log the previous and new role when the instance role changes', async () => {
+			const user = mock<Person>({ id: 'user-123', role: { slug: 'global:member' } });
+			roleRepository.findOne.mockResolvedValue(
+				mock<Role>({ slug: 'global:admin', roleType: 'global' }),
+			);
+
+			await provisioningService.provisionInstanceRoleForUser(user, 'global:admin');
+
+			expect(logger.info).toHaveBeenCalledWith(
+				'SSO instance role provisioning: user role updated',
+				expect.objectContaining({
+					userId: 'user-123',
+					previousRole: 'global:member',
+					newRole: 'global:admin',
+				}),
+			);
+		});
+
 		it('should not promote a non-owner user to global:owner', async () => {
-			const user = mock<User>({ role: { slug: 'global:member' } });
+			const user = mock<Person>({ role: { slug: 'global:member' } });
 			const roleSlug = 'global:owner';
 			roleRepository.findOne.mockResolvedValue(
 				mock<Role>({ slug: 'global:owner', roleType: 'global' }),
@@ -289,7 +330,7 @@ describe('ProvisioningService', () => {
 		});
 
 		it('should do nothing if the role has not changed', async () => {
-			const user = mock<User>({ role: { slug: 'global:owner' } });
+			const user = mock<Person>({ role: { slug: 'global:owner' } });
 			const roleSlug = 'global:owner';
 			roleRepository.findOne.mockResolvedValue(
 				mock<Role>({ slug: 'global:owner', roleType: 'global' }),
@@ -302,7 +343,7 @@ describe('ProvisioningService', () => {
 		});
 
 		it('should do nothing if the role is not a global role', async () => {
-			const user = mock<User>({ role: { slug: 'global:member' } });
+			const user = mock<Person>({ role: { slug: 'global:member' } });
 			const roleSlug = 'global:owner';
 			roleRepository.findOne.mockResolvedValue(
 				mock<Role>({ slug: 'global:owner', roleType: 'project' }),
@@ -319,7 +360,7 @@ describe('ProvisioningService', () => {
 		});
 
 		it('should not assign the agent role from a claim', async () => {
-			const user = mock<User>({ role: { slug: 'global:member' } });
+			const user = mock<Person>({ role: { slug: 'global:member' } });
 			roleRepository.findOne.mockResolvedValue(
 				mock<Role>({ slug: 'global:agent', roleType: 'global' }),
 			);
@@ -334,7 +375,7 @@ describe('ProvisioningService', () => {
 		});
 
 		it('sends telemetry event', async () => {
-			const user = mock<User>({ id: 'user-123', role: { slug: 'global:member' } });
+			const user = mock<Person>({ id: 'user-123', role: { slug: 'global:member' } });
 			const roleSlug = 'global:admin';
 
 			roleRepository.findOne.mockResolvedValue(
@@ -357,7 +398,7 @@ describe('ProvisioningService', () => {
 			};
 
 			it('should do nothing when the claim is missing and no default condition is set', async () => {
-				const user = mock<User>({ role: { slug: 'global:member' } });
+				const user = mock<Person>({ role: { slug: 'global:member' } });
 
 				await provisioningService.provisionInstanceRoleForUser(user, undefined);
 
@@ -366,7 +407,7 @@ describe('ProvisioningService', () => {
 			});
 
 			it('should assign the default condition role when the claim is missing', async () => {
-				const user = mock<User>({ role: { slug: 'global:member' } });
+				const user = mock<Person>({ role: { slug: 'global:member' } });
 				setDefaultInstanceRole('global:admin');
 				roleRepository.findOne.mockResolvedValue(
 					mock<Role>({ slug: 'global:admin', roleType: 'global' }),
@@ -380,7 +421,7 @@ describe('ProvisioningService', () => {
 			});
 
 			it('should assign the default condition role when the claim is unrecognised', async () => {
-				const user = mock<User>({ role: { slug: 'global:member' } });
+				const user = mock<Person>({ role: { slug: 'global:member' } });
 				setDefaultInstanceRole('global:admin');
 				roleRepository.findOne
 					.mockResolvedValueOnce(null) // claim lookup
@@ -394,7 +435,7 @@ describe('ProvisioningService', () => {
 			});
 
 			it('should prefer a valid claim over the default condition', async () => {
-				const user = mock<User>({ role: { slug: 'global:member' } });
+				const user = mock<Person>({ role: { slug: 'global:member' } });
 				setDefaultInstanceRole('global:admin');
 				roleRepository.findOne.mockResolvedValue(
 					mock<Role>({ slug: 'global:custom-abc123', roleType: 'global' }),
@@ -408,7 +449,7 @@ describe('ProvisioningService', () => {
 			});
 
 			it('should never assign the block access sentinel', async () => {
-				const user = mock<User>({ role: { slug: 'global:member' } });
+				const user = mock<Person>({ role: { slug: 'global:member' } });
 				setDefaultInstanceRole(BLOCK_ACCESS_ASSIGNMENT);
 
 				await provisioningService.provisionInstanceRoleForUser(user, undefined);
@@ -418,7 +459,7 @@ describe('ProvisioningService', () => {
 			});
 
 			it('should skip when the default condition role is not an assignable global role', async () => {
-				const user = mock<User>({ role: { slug: 'global:member' } });
+				const user = mock<Person>({ role: { slug: 'global:member' } });
 				setDefaultInstanceRole('project:editor');
 				roleRepository.findOne.mockResolvedValue(
 					mock<Role>({ slug: 'project:editor', roleType: 'project' }),

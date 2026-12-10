@@ -330,6 +330,25 @@ describe('Init', () => {
 			expect(initializeExpressionEngine).toHaveBeenLastCalledWith('quickjs');
 		});
 
+		it('should re-run core init after logout without registering the authentication hooks again', async () => {
+			const registerLoginHookSpy = vi.spyOn(usersStore, 'registerLoginHook');
+			const registerLogoutHookSpy = vi.spyOn(usersStore, 'registerLogoutHook');
+			const settingsStoreSpy = vi.spyOn(settingsStore, 'initialize');
+
+			await initializeCore();
+			const registeredLogoutHook = registerLogoutHookSpy.mock.calls[0][0];
+			await registeredLogoutHook();
+
+			expect(state.initialized).toBe(false);
+
+			await initializeCore();
+
+			expect(state.initialized).toBe(true);
+			expect(settingsStoreSpy).toHaveBeenCalledTimes(2);
+			expect(registerLoginHookSpy).toHaveBeenCalledTimes(1);
+			expect(registerLogoutHookSpy).toHaveBeenCalledTimes(1);
+		});
+
 		it('should stop the expression shadow run on logout', async () => {
 			usersStore.registerLogoutHook.mockImplementation((hook) => {
 				void hook();

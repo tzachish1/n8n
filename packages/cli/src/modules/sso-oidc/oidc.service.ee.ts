@@ -89,6 +89,16 @@ function safeStringify(value: unknown): string {
 	}
 }
 
+/** Shape of a claim for diagnostic logs, e.g. `array[2]`, so claim values never reach the log. */
+function describeClaimType(value: unknown): string {
+	if (value === undefined) return 'undefined';
+	return Array.isArray(value) ? `array[${value.length}]` : typeof value;
+}
+
+function isMissing(value: unknown): value is null | undefined {
+	return value === undefined || value === null;
+}
+
 @Service()
 export class OidcService {
 	private oidcConfig: OidcRuntimeConfig = DEFAULT_OIDC_RUNTIME_CONFIG;
@@ -326,14 +336,24 @@ export class OidcService {
 			throw new ForbiddenError('No claims found in the OIDC token');
 		}
 
+		// Claim keys and value types only (never values), to triage IdPs that
+		// intermittently omit role claims from the ID token.
+		this.logger.debug('OIDC token claims fingerprint (loginUser)', {
+			availableClaimKeys: Object.keys(claims),
+			rolesClaimType: describeClaimType(claims.roles),
+			groupsClaimType: describeClaimType(claims.groups),
+			hasAccessToken: typeof tokens.access_token === 'string',
+			accessTokenIsJwt:
+				typeof tokens.access_token === 'string' && tokens.access_token.split('.').length === 3,
+		});
+
 		let userInfo;
 		try {
 			userInfo = configuration.serverMetadata().userinfo_endpoint
 				? await this.openidClient.fetchUserInfo(configuration, tokens.access_token, claims.sub)
 				: claims;
 		} catch (error) {
-			this.logger.error('Failed to fetch user info', { cause: safeStringify(error) });
-			throw new BadRequestError('Invalid token');
+			userInfo = this.userInfoFromIdTokenClaims(claims, error);
 		}
 
 		if (!userInfo.email) {
@@ -361,7 +381,7 @@ export class OidcService {
 				throw new ForbiddenError('A service account cannot log in with OIDC');
 			}
 
-			await this.applySsoProvisioning(openidUser.user, claims, userInfo);
+			await this.applySsoProvisioning(openidUser.user, claims, userInfo, tokens.access_token);
 
 			return { user: openidUser.user, idToken: tokens.id_token };
 		}
@@ -384,7 +404,7 @@ export class OidcService {
 			});
 
 			await this.authIdentityRepository.save(id);
-			await this.applySsoProvisioning(foundPerson, claims, userInfo);
+			await this.applySsoProvisioning(foundPerson, claims, userInfo, tokens.access_token);
 
 			return { user: foundPerson, idToken: tokens.id_token };
 		}
@@ -413,7 +433,7 @@ export class OidcService {
 			return newUser;
 		});
 
-		await this.applySsoProvisioning(user, claims, userInfo);
+		await this.applySsoProvisioning(user, claims, userInfo, tokens.access_token);
 
 		return { user, idToken: tokens.id_token };
 	}
@@ -582,14 +602,41 @@ export class OidcService {
 				? await this.openidClient.fetchUserInfo(configuration, tokens.access_token, claims.sub)
 				: claims;
 		} catch (error) {
-			this.logger.error('Failed to fetch user info', { cause: safeStringify(error) });
-			throw new BadRequestError('Invalid token');
+			// Same fallback as `loginUser`, so Test Connection matches the real sign-in result.
+			userInfo = this.userInfoFromIdTokenClaims(claims, error);
 		}
 
 		return {
 			claims: { ...claims },
 			userInfo: { ...userInfo },
 		};
+	}
+
+	/**
+	 * Uses the ID token claims as user info when the userinfo request fails.
+	 *
+	 * Entra's userinfo endpoint is Microsoft Graph, which rejects the access token
+	 * issued for the n8n API scope that direct-claim provisioning requests. That
+	 * token must stay api-audienced (it is the on-behalf-of assertion for Graph
+	 * credential seeding), and the ID token already carries the identity claims,
+	 * so the login proceeds through the same checks as when no userinfo endpoint
+	 * is advertised. Throws when there is no email claim to fall back on.
+	 */
+	private userInfoFromIdTokenClaims(
+		claims: openidClientTypes.IDToken,
+		cause: unknown,
+	): openidClientTypes.IDToken {
+		if (typeof claims.email !== 'string' || claims.email.trim() === '') {
+			this.logger.error('Failed to fetch user info and no email claim to fall back on', {
+				cause: safeStringify(cause),
+			});
+			throw new BadRequestError('Invalid token');
+		}
+
+		this.logger.warn('Userinfo request failed, falling back to ID token claims', {
+			cause: safeStringify(cause),
+		});
+		return claims;
 	}
 
 	/**
@@ -617,6 +664,7 @@ export class OidcService {
 		person: Person,
 		claims: Record<string, unknown>,
 		userInfo: Record<string, unknown>,
+		accessToken?: string,
 	) {
 		if (await this.provisioningService.isExpressionMappingEnabled()) {
 			const context = buildOidcClaimsContext(claims, userInfo);
@@ -625,12 +673,126 @@ export class OidcService {
 		}
 
 		const provisioningConfig = await this.provisioningService.getConfig();
-		const projectRoleMapping = claims[provisioningConfig.scopesProjectsRolesClaimName];
-		const instanceRole = claims[provisioningConfig.scopesInstanceRoleClaimName];
+		let projectRoleMapping = claims[provisioningConfig.scopesProjectsRolesClaimName];
+		let instanceRole = this.resolveInstanceRoleClaim(
+			claims,
+			provisioningConfig.scopesInstanceRoleClaimName,
+			person.id,
+		);
+
+		// Azure Entra v1 tokens can omit role claims from the ID token while the
+		// access token carries them. The access token came from the same validated
+		// token response, so its payload is only re-read here, not re-verified.
+		const accessTokenClaims =
+			(instanceRole === undefined || isMissing(projectRoleMapping)) && accessToken
+				? this.decodeJwtPayloadUnsafe(accessToken)
+				: undefined;
+
+		if (accessTokenClaims) {
+			if (instanceRole === undefined) {
+				const fromAccessToken = this.resolveInstanceRoleClaim(
+					accessTokenClaims,
+					provisioningConfig.scopesInstanceRoleClaimName,
+					person.id,
+				);
+				if (fromAccessToken !== undefined) {
+					this.logger.warn(
+						'OIDC provisioning: instance role claim was missing from ID token; ' +
+							'falling back to access token claims. ' +
+							'This usually means the App Registration is on Azure Entra v1 tokens ' +
+							'(`requestedAccessTokenVersion: null`); set it to 2 or add `roles` ' +
+							'as an Optional Claim for ID tokens to silence this fallback.',
+						{ userId: person.id },
+					);
+					instanceRole = fromAccessToken;
+				}
+			}
+			if (isMissing(projectRoleMapping)) {
+				const fromAccessToken = accessTokenClaims[provisioningConfig.scopesProjectsRolesClaimName];
+				if (!isMissing(fromAccessToken)) {
+					this.logger.warn(
+						'OIDC provisioning: project role claim was missing from ID token; ' +
+							'falling back to access token claims.',
+						{ userId: person.id },
+					);
+					projectRoleMapping = fromAccessToken;
+				}
+			}
+		}
+
+		// Lets operators check that the configured claim names match what the IdP
+		// sends. Keys only, never claim values.
+		this.logger.info('OIDC provisioning lookup', {
+			userId: person.id,
+			userEmail: person.email,
+			provisionInstanceRole: provisioningConfig.scopesProvisionInstanceRole,
+			provisionProjectRoles: provisioningConfig.scopesProvisionProjectRoles,
+			instanceRoleClaimName: provisioningConfig.scopesInstanceRoleClaimName,
+			projectsRolesClaimName: provisioningConfig.scopesProjectsRolesClaimName,
+			instanceRoleClaimPresent: !isMissing(instanceRole),
+			projectsRolesClaimPresent: !isMissing(projectRoleMapping),
+			availableClaimKeys: Object.keys(claims),
+			availableUserInfoKeys: Object.keys(userInfo),
+			accessTokenClaimsConsulted: accessTokenClaims !== undefined,
+		});
+
 		// Called even when the claim is missing so the configured default condition applies
 		await this.provisioningService.provisionInstanceRoleForUser(person, instanceRole);
 		if (projectRoleMapping) {
 			await this.provisioningService.provisionProjectRolesForUser(person.id, projectRoleMapping);
+		}
+	}
+
+	/**
+	 * Reads the instance role from the configured claim, falling back to
+	 * IdP-standard claim names so a misconfigured claim name does not demote
+	 * every login to the default role. Logs which fallback key was used, never
+	 * its value.
+	 */
+	private resolveInstanceRoleClaim(
+		claims: Record<string, unknown>,
+		configuredClaimName: string,
+		userId: string,
+	): unknown {
+		const configured = claims[configuredClaimName];
+		if (!isMissing(configured)) return configured;
+
+		// Azure App Roles -> 'roles', Okta / Auth0 -> 'groups', some Okta setups ->
+		// 'appRoles' / 'app_roles'. Ordered by rough prevalence.
+		const fallbackClaimNames = ['roles', 'appRoles', 'app_roles', 'groups'];
+
+		for (const fallbackName of fallbackClaimNames) {
+			if (fallbackName === configuredClaimName) continue;
+			const value = claims[fallbackName];
+			if (isMissing(value)) continue;
+
+			this.logger.warn(
+				'OIDC provisioning: configured instance role claim was missing; using IdP-standard fallback. ' +
+					'Set N8N_SSO_SCOPES_INSTANCE_ROLE_CLAIM_NAME (or update the DB row) to the fallback name to silence this warning.',
+				{ userId, configuredClaimName, fallbackUsed: fallbackName },
+			);
+			return value;
+		}
+
+		return undefined;
+	}
+
+	/**
+	 * Decodes a compact-JWS payload without verifying its signature. Only for
+	 * re-reading claims from an access token that `authorizationCodeGrant` has
+	 * already accepted. Returns `undefined` for opaque or malformed tokens.
+	 */
+	private decodeJwtPayloadUnsafe(token: string): Record<string, unknown> | undefined {
+		const parts = token.split('.');
+		if (parts.length !== 3) return undefined;
+		try {
+			const parsed: unknown = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+			return isRecord(parsed) ? parsed : undefined;
+		} catch (error) {
+			this.logger.debug('OIDC: failed to decode access token payload', {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return undefined;
 		}
 	}
 

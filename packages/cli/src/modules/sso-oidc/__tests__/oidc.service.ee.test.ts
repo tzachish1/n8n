@@ -577,7 +577,7 @@ describe('OidcService', () => {
 			await expect(promise).rejects.toThrow('No claims found in the OIDC token');
 		});
 
-		it('throws an error if fetchUserInfo throws an error', async () => {
+		it('throws an error if fetchUserInfo fails and the ID token has no email claim', async () => {
 			oidcService.verifyState = vi.fn().mockReturnValue('valid-state');
 			oidcService.verifyNonce = vi.fn().mockReturnValue('valid-nonce');
 			// @ts-expect-error - getOidcConfiguration is private and only accessible within class 'OidcService'
@@ -597,6 +597,53 @@ describe('OidcService', () => {
 			const promise = oidcService.loginUser(callbackUrl, storedState, storedNonce);
 			await expect(promise).rejects.toThrow(BadRequestError);
 			await expect(promise).rejects.toThrow('Invalid token');
+		});
+
+		it('falls back to ID token claims when the userinfo request fails', async () => {
+			oidcService.verifyState = vi.fn().mockReturnValue('valid-state');
+			oidcService.verifyNonce = vi.fn().mockReturnValue('valid-nonce');
+			// @ts-expect-error - getOidcConfiguration is private and only accessible within class 'OidcService'
+			oidcService.getOidcConfiguration = vi.fn().mockResolvedValue(configurationWithUserInfo);
+			// @ts-expect-error - applySsoProvisioning is private and only accessible within class 'OidcService'
+			oidcService.applySsoProvisioning = vi.fn().mockResolvedValue(undefined);
+			authIdentityRepository.findOne = vi.fn().mockResolvedValue({
+				user: Object.assign(new Person(), { email: 'john.doe@test.com' }),
+			} as any);
+
+			const idTokenClaims = {
+				sub: 'valid-subject',
+				email: 'john.doe@test.com',
+				name: 'John Doe',
+				given_name: 'John',
+				family_name: 'Doe',
+			};
+			vi.mocked(client.authorizationCodeGrant).mockResolvedValue({
+				access_token: 'valid-access-token',
+				token_type: 'bearer',
+				claims: () => idTokenClaims,
+			} as unknown as client.TokenEndpointResponse & client.TokenEndpointResponseHelpers);
+			// Entra rejects the userinfo call when the access token is audienced for
+			// the n8n API rather than Microsoft Graph.
+			vi.mocked(client.fetchUserInfo).mockRejectedValue(new Error('Invalid token'));
+
+			const callbackUrl = new URL('https://example.com/callback');
+			const storedState = oidcService.generateState().signed;
+			const storedNonce = oidcService.generateNonce().signed;
+
+			const { user } = await oidcService.loginUser(callbackUrl, storedState, storedNonce);
+
+			expect(user.email).toEqual('john.doe@test.com');
+			// @ts-expect-error - applySsoProvisioning is private and only accessible within class 'OidcService'
+			expect(oidcService.applySsoProvisioning).toHaveBeenCalledWith(
+				user,
+				idTokenClaims,
+				idTokenClaims,
+				'valid-access-token',
+			);
+			expect(logger.warn).toHaveBeenCalledWith(
+				'Userinfo request failed, falling back to ID token claims',
+				expect.objectContaining({ cause: expect.any(String) }),
+			);
 		});
 
 		it('throws an error if there is no email', async () => {
@@ -683,6 +730,7 @@ describe('OidcService', () => {
 					email_verified: true,
 					email: 'john.doe@test.com',
 				},
+				'valid-access-token',
 			);
 		});
 
@@ -723,6 +771,7 @@ describe('OidcService', () => {
 					email_verified: true,
 					email: 'john.doe@test.com',
 				},
+				'valid-access-token',
 			);
 		});
 
@@ -915,6 +964,42 @@ describe('OidcService', () => {
 			expect(result).toEqual({ claims, userInfo: claims });
 			expect(client.fetchUserInfo).not.toHaveBeenCalled();
 		});
+
+		describe('when the UserInfo request fails', () => {
+			beforeEach(() => {
+				vi.mocked(client.discovery).mockResolvedValue(
+					new client.Configuration(
+						{ ...metadata, userinfo_endpoint: 'https://example.com/userinfo' },
+						mockOidcConfig.clientId,
+					),
+				);
+				vi.mocked(client.fetchUserInfo).mockRejectedValue(new Error('Invalid token'));
+			});
+
+			// Keeps Test Connection consistent with the real sign-in path.
+			it('returns ID token claims as user info in the test callback', async () => {
+				const result = await oidcService.processTestCallback(callbackUrl, 'state', 'nonce');
+
+				expect(result).toEqual({ claims, userInfo: claims });
+				expect(client.fetchUserInfo).toHaveBeenCalledWith(
+					expect.any(client.Configuration),
+					'valid-access-token',
+					claims.sub,
+				);
+			});
+
+			it('rejects the test callback when the ID token has no email claim', async () => {
+				vi.mocked(client.authorizationCodeGrant).mockResolvedValue({
+					access_token: 'valid-access-token',
+					token_type: 'bearer',
+					claims: () => ({ sub: claims.sub }),
+				} as unknown as client.TokenEndpointResponse & client.TokenEndpointResponseHelpers);
+
+				const promise = oidcService.processTestCallback(callbackUrl, 'state', 'nonce');
+				await expect(promise).rejects.toThrow(BadRequestError);
+				await expect(promise).rejects.toThrow('Invalid token');
+			});
+		});
 	});
 
 	describe('login flow requires OIDC to be the active, enabled method', () => {
@@ -1036,6 +1121,146 @@ describe('OidcService', () => {
 				user.id,
 				'project-1:editor',
 			);
+		});
+
+		it('falls back to an IdP-standard claim when the configured instance role claim is missing', async () => {
+			vi.mocked(client.authorizationCodeGrant).mockResolvedValue({
+				access_token: 'valid-access-token',
+				token_type: 'bearer',
+				claims: () => ({ sub: 'user-123', roles: 'global:admin' }),
+			} as unknown as client.TokenEndpointResponse & client.TokenEndpointResponseHelpers);
+			provisioningService.isExpressionMappingEnabled = vi.fn().mockResolvedValue(false);
+			provisioningService.provisionInstanceRoleForUser = vi.fn().mockResolvedValue(undefined);
+			authIdentityRepository.findOne = vi.fn().mockResolvedValue({ user });
+
+			const callbackUrl = new URL('https://example.com/callback');
+			const storedState = oidcService.generateState().signed;
+			const storedNonce = oidcService.generateNonce().signed;
+			await oidcService.loginUser(callbackUrl, storedState, storedNonce);
+
+			expect(provisioningService.provisionInstanceRoleForUser).toHaveBeenCalledWith(
+				user,
+				'global:admin',
+			);
+			expect(logger.warn).toHaveBeenCalledWith(
+				expect.stringContaining('using IdP-standard fallback'),
+				{ userId: user.id, configuredClaimName: 'n8n_instance_role', fallbackUsed: 'roles' },
+			);
+		});
+
+		describe('access token fallback (Azure Entra v1 token edge case)', () => {
+			const buildJwt = (payload: object): string => {
+				const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString(
+					'base64url',
+				);
+				const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+				return `${header}.${body}.signature-not-checked`;
+			};
+
+			const mockTokens = (accessToken: string, idTokenClaims: Record<string, unknown>) => {
+				vi.mocked(client.authorizationCodeGrant).mockResolvedValue({
+					access_token: accessToken,
+					token_type: 'bearer',
+					claims: () => idTokenClaims,
+				} as unknown as client.TokenEndpointResponse & client.TokenEndpointResponseHelpers);
+			};
+
+			const login = async () =>
+				await oidcService.loginUser(
+					new URL('https://example.com/callback'),
+					oidcService.generateState().signed,
+					oidcService.generateNonce().signed,
+				);
+
+			beforeEach(() => {
+				provisioningService.isExpressionMappingEnabled = vi.fn().mockResolvedValue(false);
+				provisioningService.getConfig = vi.fn().mockResolvedValue({
+					scopesInstanceRoleClaimName: 'roles',
+					scopesProjectsRolesClaimName: 'n8n_projects',
+					scopesProvisionInstanceRole: true,
+					scopesProvisionProjectRoles: false,
+				});
+				provisioningService.provisionInstanceRoleForUser = vi.fn().mockResolvedValue(undefined);
+				authIdentityRepository.findOne = vi.fn().mockResolvedValue({ user });
+			});
+
+			it('uses access-token claims when ID token has no roles claim', async () => {
+				mockTokens(buildJwt({ sub: 'user-123', roles: 'global:admin' }), { sub: 'user-123' });
+
+				await login();
+
+				expect(provisioningService.provisionInstanceRoleForUser).toHaveBeenCalledWith(
+					user,
+					'global:admin',
+				);
+				expect(logger.info).toHaveBeenCalledWith(
+					'OIDC provisioning lookup',
+					expect.objectContaining({
+						instanceRoleClaimPresent: true,
+						accessTokenClaimsConsulted: true,
+					}),
+				);
+			});
+
+			it('does not consult access-token claims when ID token already provides roles', async () => {
+				mockTokens(buildJwt({ sub: 'user-123', roles: 'global:owner' }), {
+					sub: 'user-123',
+					roles: 'global:admin',
+					n8n_projects: ['proj-1:editor'],
+				});
+
+				await login();
+
+				expect(provisioningService.provisionInstanceRoleForUser).toHaveBeenCalledWith(
+					user,
+					'global:admin',
+				);
+				expect(logger.info).toHaveBeenCalledWith(
+					'OIDC provisioning lookup',
+					expect.objectContaining({ accessTokenClaimsConsulted: false }),
+				);
+			});
+
+			it('passes undefined through when neither ID token nor access token has roles', async () => {
+				mockTokens(buildJwt({ sub: 'user-123' }), { sub: 'user-123' });
+
+				await login();
+
+				expect(provisioningService.provisionInstanceRoleForUser).toHaveBeenCalledWith(
+					user,
+					undefined,
+				);
+			});
+
+			it('handles non-JWT (opaque) access tokens by skipping the fallback', async () => {
+				mockTokens('opaque-not-a-jwt', { sub: 'user-123' });
+
+				await login();
+
+				expect(provisioningService.provisionInstanceRoleForUser).toHaveBeenCalledWith(
+					user,
+					undefined,
+				);
+			});
+
+			it('uses access-token claims for project role mapping when ID token has none', async () => {
+				provisioningService.getConfig = vi.fn().mockResolvedValue({
+					scopesInstanceRoleClaimName: 'roles',
+					scopesProjectsRolesClaimName: 'n8n_projects',
+					scopesProvisionInstanceRole: false,
+					scopesProvisionProjectRoles: true,
+				});
+				provisioningService.provisionProjectRolesForUser = vi.fn().mockResolvedValue(undefined);
+				mockTokens(buildJwt({ sub: 'user-123', n8n_projects: ['proj-1:editor'] }), {
+					sub: 'user-123',
+				});
+
+				await login();
+
+				expect(provisioningService.provisionProjectRolesForUser).toHaveBeenCalledWith(user.id, [
+					'proj-1:editor',
+				]);
+			});
 		});
 	});
 
@@ -1355,6 +1580,22 @@ describe('OidcService', () => {
 			.mockResolvedValue({ email: 'john.doe@test.com' } as any);
 
 		await expect(login()).rejects.toThrow(BadRequestError);
+		expect(authIdentityRepository.save).not.toHaveBeenCalled();
+	});
+
+	it('should keep the ID token email_verified claim when falling back from a failed userinfo request', async () => {
+		mockAuthCallbackWith({});
+		vi.mocked(client.authorizationCodeGrant).mockResolvedValue({
+			access_token: 'valid-access-token',
+			token_type: 'bearer',
+			claims: () => ({ sub: 'valid-subject', email: 'john.doe@test.com', email_verified: false }),
+		} as unknown as client.TokenEndpointResponse & client.TokenEndpointResponseHelpers);
+		vi.mocked(client.fetchUserInfo).mockRejectedValue(new Error('Invalid token'));
+		personRepository.findByEmailWithAuthIdentities = vi
+			.fn()
+			.mockResolvedValue({ email: 'john.doe@test.com' } as any);
+
+		await expect(login()).rejects.toThrow('Email address is not verified by the identity provider');
 		expect(authIdentityRepository.save).not.toHaveBeenCalled();
 	});
 
