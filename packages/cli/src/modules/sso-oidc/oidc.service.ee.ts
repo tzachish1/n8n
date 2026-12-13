@@ -898,7 +898,10 @@ export class OidcService {
 	private jwksRefreshInFlight?: { uri: string; promise: Promise<import('jose').JSONWebKeySet> };
 	private lastJwksRefreshAt = 0;
 
-	private async fetchJwks(jwksUri: string, forceRefresh = false): Promise<import('jose').JSONWebKeySet> {
+	private async fetchJwks(
+		jwksUri: string,
+		forceRefresh = false,
+	): Promise<import('jose').JSONWebKeySet> {
 		const now = Date.now();
 		if (
 			!forceRefresh &&
@@ -1333,26 +1336,28 @@ export class OidcService {
 		try {
 			do {
 				this.reloadPending = false;
-				this.logger.debug('OIDC configuration changed, starting to load it from the database');
-				const configFromDB = await this.loadConfigurationFromDatabase(true);
-				if (configFromDB) {
-					this.oidcConfig = configFromDB;
-					this.cachedOidcConfiguration = undefined;
-				} else {
-					this.logger.warn('OIDC configuration not found in database, ignoring reload message');
+				try {
+					this.logger.debug('OIDC configuration changed, starting to load it from the database');
+					const configFromDB = await this.loadConfigurationFromDatabase(true);
+					if (configFromDB) {
+						this.oidcConfig = configFromDB;
+						this.cachedOidcConfiguration = undefined;
+					} else {
+						this.logger.warn('OIDC configuration not found in database, ignoring reload message');
+					}
+					await reloadAuthenticationMethod();
+
+					const isOidcLoginEnabled = isOidcCurrentAuthenticationMethod();
+
+					this.logger.debug(`OIDC login is now ${isOidcLoginEnabled ? 'enabled' : 'disabled'}.`);
+
+					Container.get(GlobalConfig).sso.oidc.loginEnabled = isOidcLoginEnabled;
+				} catch (error) {
+					this.logger.error('OIDC configuration changed, failed to reload OIDC configuration', {
+						error,
+					});
 				}
-				await reloadAuthenticationMethod();
-
-				const isOidcLoginEnabled = isOidcCurrentAuthenticationMethod();
-
-				this.logger.debug(`OIDC login is now ${isOidcLoginEnabled ? 'enabled' : 'disabled'}.`);
-
-				Container.get(GlobalConfig).sso.oidc.loginEnabled = isOidcLoginEnabled;
 			} while (this.reloadPending);
-		} catch (error) {
-			this.logger.error('OIDC configuration changed, failed to reload OIDC configuration', {
-				error,
-			});
 		} finally {
 			this.isReloading = false;
 		}

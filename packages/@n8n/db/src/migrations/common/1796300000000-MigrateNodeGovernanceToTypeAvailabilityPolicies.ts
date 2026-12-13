@@ -499,6 +499,7 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 		const { escape, runQuery, parseJson } = ctx;
 		const column = escape.columnName;
 
+		let versionBumped = false;
 		if (
 			(plan.defaultAction === 'deny' && existingScope.defaultAction !== 'deny') ||
 			(plan.defaultAction === 'delegate' && existingScope.defaultAction === 'allow')
@@ -511,6 +512,7 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 				WHERE ${column('id')} = :id`,
 				{ defaultAction: plan.defaultAction, updatedBy: UPDATED_BY, id: existingScope.id },
 			);
+			versionBumped = true;
 			ctx.logger.warn(
 				`[${ctx.migrationName}] Tightened existing ${plan.kind} scope of ${plan.projectId ?? 'the instance'} from defaultAction="${existingScope.defaultAction}" to "${plan.defaultAction}" to preserve legacy governance block default.`,
 			);
@@ -709,6 +711,16 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 				allowPriority = await renumberTier(false, 0);
 			}
 			await attachRules(missingAllowRules, allowPriority, false);
+		}
+
+		if (!versionBumped) {
+			await runQuery(
+				`UPDATE ${escape.tableName(SCOPE_TABLE)}
+				SET ${column('version')} = ${column('version')} + 1,
+					${column('updatedBy')} = :updatedBy
+				WHERE ${column('id')} = :id`,
+				{ updatedBy: UPDATED_BY, id: existingScope.id },
+			);
 		}
 
 		return missingRules.length;

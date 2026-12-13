@@ -201,10 +201,47 @@ describe('OidcService', () => {
 
 			await oidcService.reload();
 
+			expect(settingsRepository.findByKey).toHaveBeenCalledTimes(1);
 			expect(logger.error).toHaveBeenCalledWith(
 				'OIDC configuration changed, failed to reload OIDC configuration',
 				{ error },
 			);
+		});
+
+		it('should process a queued reload notification even when the first reload fails', async () => {
+			const firstError = new Error('Transient database error');
+			const updatedConfig = {
+				...mockOidcConfig,
+				clientId: 'updated-client-id',
+			};
+
+			let rejectFirstRead!: (reason?: unknown) => void;
+			const firstRead = new Promise<never>((_resolve, reject) => {
+				rejectFirstRead = reject;
+			});
+
+			settingsRepository.findByKey = vi
+				.fn()
+				.mockReturnValueOnce(firstRead)
+				.mockResolvedValueOnce({
+					key: OIDC_PREFERENCES_DB_KEY,
+					value: JSON.stringify(updatedConfig),
+					loadOnStartup: true,
+				});
+
+			const firstReload = oidcService.reload();
+			// Queue a second notification while the first reload is still in flight.
+			await oidcService.reload();
+
+			rejectFirstRead(firstError);
+			await firstReload;
+
+			expect(settingsRepository.findByKey).toHaveBeenCalledTimes(2);
+			expect(logger.error).toHaveBeenCalledWith(
+				'OIDC configuration changed, failed to reload OIDC configuration',
+				{ error: firstError },
+			);
+			expect(oidcService.oidcConfig?.clientId).toBe('updated-client-id');
 		});
 	});
 

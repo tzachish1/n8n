@@ -382,9 +382,10 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies migration', () => {
 		expect(await count(POLICY_TABLE)).toBe(0);
 	});
 
-	it('keeps a scope that already exists and does not duplicate its policy', async () => {
+	it('keeps a scope that already exists, backfills missing legacy rules, and does not duplicate existing ones', async () => {
 		await createLegacySchema();
 		await addPolicy('block', 'node', 'n8n-nodes-base.slack');
+		await addPolicy('block', 'node', 'n8n-nodes-base.discord');
 		await withContext(async (context) => {
 			await insert(context, SCOPE_TABLE, {
 				id: 'existing-scope',
@@ -393,16 +394,39 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies migration', () => {
 				defaultAction: 'allow',
 				updatedBy: 'user-1',
 			});
+			await insert(context, POLICY_TABLE, {
+				id: 'existing-policy',
+				kind: 'node-types',
+				rules: JSON.stringify([
+					{
+						id: 'r1',
+						action: 'deny',
+						selector: { kind: 'name', value: 'n8n-nodes-base.slack' },
+					},
+				]),
+				updatedBy: 'user-1',
+			});
+			await insert(context, ATTACHMENT_TABLE, {
+				scopeId: 'existing-scope',
+				policyId: 'existing-policy',
+				priority: 0,
+				isFloor: false,
+			});
 		});
 
 		await migrate();
 
-		expect(await readScope('node-types', null)).toEqual({ defaultAction: 'allow', rules: [] });
+		const scope = await readScope('node-types', null);
+		expect(scope?.defaultAction).toBe('allow');
+		expect(summarize(scope?.rules ?? [])).toEqual([
+			'deny:name:n8n-nodes-base.discord',
+			'deny:name:n8n-nodes-base.slack',
+		]);
 		expect(await count(SCOPE_TABLE)).toBe(1);
-		expect(await count(POLICY_TABLE)).toBe(0);
+		expect(await count(POLICY_TABLE)).toBe(2);
 	});
 
-	it('removes the legacy tables, column and settings', async () => {
+	it('preserves the legacy tables, column and settings for rolling-upgrade safety', async () => {
 		await createLegacySchema();
 		await setGlobalDefault('block');
 		await setGlobalDefault('block', 'features.governance.defaultBehavior');
@@ -423,14 +447,14 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies migration', () => {
 		await migrate();
 
 		for (const table of LEGACY_TABLES) {
-			expect(await tableExists(table)).toBe(false);
+			expect(await tableExists(table)).toBe(true);
 		}
 		expect(
 			await withContext(
 				async ({ queryRunner, tablePrefix }) =>
 					await queryRunner.hasColumn(`${tablePrefix}project`, 'governanceDefaultBehavior'),
 			),
-		).toBe(false);
+		).toBe(true);
 
 		const settings = await withContext(
 			async ({ escape, runQuery }) =>
@@ -438,9 +462,12 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies migration', () => {
 					`SELECT ${escape.columnName('key')} AS ${escape.columnName('key')} FROM ${escape.tableName('settings')} WHERE ${escape.columnName('key')} IN ('governance.defaultBehavior', 'features.governance.defaultBehavior', 'unrelated.setting')`,
 				),
 		);
-		expect(settings.map(({ key }) => key)).toEqual(['unrelated.setting']);
+		expect(settings.map(({ key }) => key).sort()).toEqual([
+			'features.governance.defaultBehavior',
+			'governance.defaultBehavior',
+			'unrelated.setting',
+		]);
 
-		// The projects survive the column drop, together with the rows that reference them.
 		expect(await count('project')).toBe(projectsBefore);
 		expect(await count(SCOPE_TABLE)).toBe(2);
 	});
@@ -543,6 +570,16 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies migration', () => {
 				priority: 2,
 				isFloor: false,
 			});
+
+			// Scope version must be incremented so stale editors holding version 1 are rejected.
+			const [{ version }] = await withContext(
+				async ({ escape, runQuery }) =>
+					await runQuery<Array<{ version: number | string }>>(
+						`SELECT ${escape.columnName('version')} AS ${escape.columnName('version')} FROM ${escape.tableName(SCOPE_TABLE)} WHERE ${escape.columnName('id')} = :id`,
+						{ id: 'existing-scope' },
+					),
+			);
+			expect(Number(version)).toBe(2);
 		});
 
 		it('keeps floor and normal tiers separate when prepending a legacy deny to floor [INT32_MIN, 1]', async () => {
