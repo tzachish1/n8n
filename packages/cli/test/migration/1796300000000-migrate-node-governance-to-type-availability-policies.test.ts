@@ -444,4 +444,215 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies migration', () => {
 		expect(await count('project')).toBe(projectsBefore);
 		expect(await count(SCOPE_TABLE)).toBe(2);
 	});
+
+	describe('renumbering extreme attachment priorities', () => {
+		const INT32_MIN = -2147483648;
+		const INT32_MAX = 2147483647;
+
+		async function readAttachments(scopeId: string) {
+			return await withContext(async ({ escape, runQuery }) => {
+				const column = escape.columnName;
+				const rows = await runQuery<
+					Array<{
+						policyId: string;
+						priority: number | string;
+						isFloor: boolean | number;
+						rules: string | Rule[];
+					}>
+				>(
+					`SELECT a.${column('policyId')} AS ${column('policyId')},
+						a.${column('priority')} AS ${column('priority')},
+						a.${column('isFloor')} AS ${column('isFloor')},
+						p.${column('rules')} AS ${column('rules')}
+					FROM ${escape.tableName(ATTACHMENT_TABLE)} a
+					JOIN ${escape.tableName(POLICY_TABLE)} p ON p.${column('id')} = a.${column('policyId')}
+					WHERE a.${column('scopeId')} = :scopeId
+					ORDER BY a.${column('isFloor')} DESC, a.${column('priority')} ASC`,
+					{ scopeId },
+				);
+
+				return rows.map((row) => ({
+					policyId: row.policyId,
+					priority: Number(row.priority),
+					isFloor: Boolean(row.isFloor),
+					rules: typeof row.rules === 'string' ? (JSON.parse(row.rules) as Rule[]) : row.rules,
+				}));
+			});
+		}
+
+		async function seedAttachment(
+			scopeId: string,
+			policyId: string,
+			priority: number,
+			rule: Rule,
+			isFloor = false,
+		) {
+			await withContext(async (context) => {
+				await insert(context, POLICY_TABLE, {
+					id: policyId,
+					kind: 'node-types',
+					rules: JSON.stringify([{ id: `${policyId}-r1`, ...rule }]),
+					updatedBy: 'user-1',
+				});
+				await insert(context, ATTACHMENT_TABLE, {
+					scopeId,
+					policyId,
+					priority,
+					isFloor,
+				});
+			});
+		}
+
+		it('prepends a legacy deny to [INT32_MIN, 1] without violating unique attachment slots', async () => {
+			await createLegacySchema();
+			await addPolicy('block', 'node', 'n8n-nodes-base.slack');
+			await withContext(async (context) => {
+				await insert(context, SCOPE_TABLE, {
+					id: 'existing-scope',
+					kind: 'node-types',
+					projectId: null,
+					defaultAction: 'allow',
+					updatedBy: 'user-1',
+				});
+			});
+			await seedAttachment('existing-scope', 'existing-first', INT32_MIN, {
+				action: 'allow',
+				selector: { kind: 'name', value: 'n8n-nodes-base.httpRequest' },
+			});
+			await seedAttachment('existing-scope', 'existing-second', 1, {
+				action: 'allow',
+				selector: { kind: 'name', value: 'n8n-nodes-base.github' },
+			});
+
+			await migrate();
+
+			const attachments = await readAttachments('existing-scope');
+			expect(attachments).toHaveLength(3);
+			expect(attachments[0]).toMatchObject({
+				priority: 0,
+				isFloor: false,
+			});
+			expect(summarize(attachments[0].rules)).toEqual(['deny:name:n8n-nodes-base.slack']);
+			expect(attachments[1]).toMatchObject({
+				policyId: 'existing-first',
+				priority: 1,
+				isFloor: false,
+			});
+			expect(attachments[2]).toMatchObject({
+				policyId: 'existing-second',
+				priority: 2,
+				isFloor: false,
+			});
+		});
+
+		it('keeps floor and normal tiers separate when prepending a legacy deny to floor [INT32_MIN, 1]', async () => {
+			await createLegacySchema();
+			await addPolicy('block', 'node', 'n8n-nodes-base.slack');
+			await withContext(async (context) => {
+				await insert(context, SCOPE_TABLE, {
+					id: 'existing-scope',
+					kind: 'node-types',
+					projectId: null,
+					defaultAction: 'allow',
+					updatedBy: 'user-1',
+				});
+			});
+			await seedAttachment(
+				'existing-scope',
+				'floor-first',
+				INT32_MIN,
+				{
+					action: 'allow',
+					selector: { kind: 'name', value: 'n8n-nodes-base.httpRequest' },
+				},
+				true,
+			);
+			await seedAttachment(
+				'existing-scope',
+				'floor-second',
+				1,
+				{
+					action: 'allow',
+					selector: { kind: 'name', value: 'n8n-nodes-base.github' },
+				},
+				true,
+			);
+			await seedAttachment(
+				'existing-scope',
+				'normal-untouched',
+				0,
+				{
+					action: 'allow',
+					selector: { kind: 'name', value: 'n8n-nodes-base.discord' },
+				},
+				false,
+			);
+
+			await migrate();
+
+			const attachments = await readAttachments('existing-scope');
+			const floorAttachments = attachments.filter((a) => a.isFloor);
+			const normalAttachments = attachments.filter((a) => !a.isFloor);
+
+			expect(floorAttachments).toHaveLength(3);
+			expect(floorAttachments[0].priority).toBe(0);
+			expect(summarize(floorAttachments[0].rules)).toEqual(['deny:name:n8n-nodes-base.slack']);
+			expect(floorAttachments[1]).toMatchObject({ policyId: 'floor-first', priority: 1 });
+			expect(floorAttachments[2]).toMatchObject({ policyId: 'floor-second', priority: 2 });
+
+			expect(normalAttachments).toHaveLength(1);
+			expect(normalAttachments[0]).toMatchObject({ policyId: 'normal-untouched', priority: 0 });
+		});
+
+		it('appends a legacy rule to [-1, 0, INT32_MAX] without violating unique attachment slots', async () => {
+			await createLegacySchema();
+			await addPolicy('allow', 'node', 'n8n-nodes-base.slack');
+			await withContext(async (context) => {
+				await insert(context, SCOPE_TABLE, {
+					id: 'existing-scope',
+					kind: 'node-types',
+					projectId: null,
+					defaultAction: 'allow',
+					updatedBy: 'user-1',
+				});
+			});
+			await seedAttachment('existing-scope', 'existing-neg', -1, {
+				action: 'allow',
+				selector: { kind: 'name', value: 'n8n-nodes-base.httpRequest' },
+			});
+			await seedAttachment('existing-scope', 'existing-zero', 0, {
+				action: 'allow',
+				selector: { kind: 'name', value: 'n8n-nodes-base.github' },
+			});
+			await seedAttachment('existing-scope', 'existing-max', INT32_MAX, {
+				action: 'allow',
+				selector: { kind: 'name', value: 'n8n-nodes-base.discord' },
+			});
+
+			await migrate();
+
+			const attachments = await readAttachments('existing-scope');
+			expect(attachments).toHaveLength(4);
+			expect(attachments[0]).toMatchObject({
+				policyId: 'existing-neg',
+				priority: 0,
+				isFloor: false,
+			});
+			expect(attachments[1]).toMatchObject({
+				policyId: 'existing-zero',
+				priority: 1,
+				isFloor: false,
+			});
+			expect(attachments[2]).toMatchObject({
+				policyId: 'existing-max',
+				priority: 2,
+				isFloor: false,
+			});
+			expect(attachments[3]).toMatchObject({
+				priority: 3,
+				isFloor: false,
+			});
+			expect(summarize(attachments[3].rules)).toEqual(['allow:name:n8n-nodes-base.slack']);
+		});
+	});
 });

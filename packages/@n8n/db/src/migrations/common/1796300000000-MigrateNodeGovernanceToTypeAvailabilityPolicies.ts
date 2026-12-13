@@ -519,7 +519,11 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 		if (plan.rules.length === 0) return 0;
 
 		const existingAttachments = await runQuery<
-			Array<{ rules: unknown; priority: number | string; isFloor?: boolean | number }>
+			Array<{
+				rules: string | Array<{ action?: string; selector?: { kind?: string; value?: string } }>;
+				priority: number | string;
+				isFloor?: boolean | number;
+			}>
 		>(
 			`SELECT p.${column('rules')} AS rules, a.${column('priority')} AS priority, a.${column('isFloor')} AS ${column('isFloor')}
 			FROM ${escape.tableName(ATTACHMENT_TABLE)} a
@@ -571,36 +575,62 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 				ORDER BY ${column('priority')} ASC`,
 				{ scopeId: existingScope.id, isFloor },
 			);
+			const finalEnd = startAt + tierRows.length - 1;
 			const usedPriorities = new Set(tierRows.map((r) => Number(r.priority)));
-			// Move any row whose target slot is occupied to a free temporary slot first.
-			let tempSlot = startAt + tierRows.length;
-			for (let idx = 0; idx < tierRows.length; idx++) {
-				const target = startAt + idx;
-				const current = Number(tierRows[idx].priority);
-				if (current === target) continue;
-				if (usedPriorities.has(target)) {
-					while (usedPriorities.has(tempSlot)) tempSlot++;
-					await runQuery(
-						`UPDATE ${escape.tableName(ATTACHMENT_TABLE)}
-						SET ${column('priority')} = :nextPriority
-						WHERE ${column('scopeId')} = :scopeId AND ${column('policyId')} = :policyId AND ${column('isFloor')} = :isFloor`,
-						{
-							nextPriority: tempSlot,
-							scopeId: existingScope.id,
-							policyId: tierRows[idx].policyId,
-							isFloor,
-						},
-					);
-					usedPriorities.delete(current);
-					usedPriorities.add(tempSlot);
-					tierRows[idx].priority = tempSlot;
-					tempSlot++;
+			let nextTempHigh = finalEnd + 1;
+			let nextTempLow = startAt - 1;
+
+			const allocateTempPriority = (): number => {
+				while (nextTempHigh <= INT32_MAX && usedPriorities.has(nextTempHigh)) {
+					nextTempHigh++;
 				}
-			}
+				if (nextTempHigh <= INT32_MAX) {
+					const slot = nextTempHigh;
+					nextTempHigh++;
+					return slot;
+				}
+				while (nextTempLow >= INT32_MIN && usedPriorities.has(nextTempLow)) {
+					nextTempLow--;
+				}
+				if (nextTempLow >= INT32_MIN) {
+					const slot = nextTempLow;
+					nextTempLow--;
+					return slot;
+				}
+				throw new Error(
+					`[${ctx.migrationName}] Unable to allocate temporary priority slot within signed 32-bit bounds.`,
+				);
+			};
+
+			// Move every row whose priority changes to a distinct, unused temporary slot outside
+			// the final destination range [startAt, finalEnd] and within signed 32-bit bounds.
 			for (let idx = 0; idx < tierRows.length; idx++) {
 				const target = startAt + idx;
 				const current = Number(tierRows[idx].priority);
 				if (current === target) continue;
+
+				const tempSlot = allocateTempPriority();
+				await runQuery(
+					`UPDATE ${escape.tableName(ATTACHMENT_TABLE)}
+					SET ${column('priority')} = :nextPriority
+					WHERE ${column('scopeId')} = :scopeId AND ${column('policyId')} = :policyId AND ${column('isFloor')} = :isFloor`,
+					{
+						nextPriority: tempSlot,
+						scopeId: existingScope.id,
+						policyId: tierRows[idx].policyId,
+						isFloor,
+					},
+				);
+				usedPriorities.delete(current);
+				usedPriorities.add(tempSlot);
+				tierRows[idx].priority = tempSlot;
+			}
+
+			for (let idx = 0; idx < tierRows.length; idx++) {
+				const target = startAt + idx;
+				const current = Number(tierRows[idx].priority);
+				if (current === target) continue;
+
 				await runQuery(
 					`UPDATE ${escape.tableName(ATTACHMENT_TABLE)}
 					SET ${column('priority')} = :nextPriority

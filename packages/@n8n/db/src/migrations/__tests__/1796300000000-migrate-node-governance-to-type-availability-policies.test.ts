@@ -23,6 +23,12 @@ type Fixture = {
 		projectId: string | null;
 		defaultAction?: string;
 		rules?: Array<{ action: string; selector: { kind: string; value: string } }>;
+		attachments?: Array<{
+			policyId: string;
+			priority: number;
+			isFloor?: boolean;
+			rules: Array<{ action: string; selector: { kind: string; value: string } }>;
+		}>;
 	}>;
 };
 
@@ -41,10 +47,39 @@ function setup(fixture: Fixture = {}) {
 	const isPostgres = fixture.isPostgres ?? false;
 	const existingTables = new Set(fixture.tables ?? ALL_LEGACY_TABLES);
 	const inserts: Insert[] = [];
+	const updates: Array<{ table: string; params: Params }> = [];
 	const statements: string[] = [];
 	const dropped: string[] = [];
 	const droppedColumns: Array<{ table: string; columns: string[] }> = [];
 	const hasTableCalls: string[] = [];
+
+	const attachmentState = new Map<
+		string,
+		Array<{
+			policyId: string;
+			priority: number;
+			isFloor: boolean;
+			rules: Array<{ action: string; selector: { kind: string; value: string } }>;
+		}>
+	>();
+	for (const scope of fixture.existingScopes ?? []) {
+		const scopeId = scope.id ?? 'existing';
+		if (scope.attachments) {
+			attachmentState.set(
+				scopeId,
+				scope.attachments.map((a) => ({
+					policyId: a.policyId,
+					priority: a.priority,
+					isFloor: Boolean(a.isFloor),
+					rules: a.rules,
+				})),
+			);
+		} else if (scope.rules?.length) {
+			attachmentState.set(scopeId, [
+				{ policyId: 'existing-policy', priority: 0, isFloor: false, rules: scope.rules },
+			]);
+		}
+	}
 
 	const table = (name: string) => `"${prefix}${name}"`;
 
@@ -54,6 +89,30 @@ function setup(fixture: Fixture = {}) {
 
 		if (insertTarget) {
 			inserts.push({ table: insertTarget[1], params });
+			return [];
+		}
+		const updateTarget = /^\s*UPDATE "([^"]+)"/.exec(sql);
+		if (updateTarget) {
+			updates.push({ table: updateTarget[1], params });
+			if (updateTarget[1] === `${prefix}type_availability_policy_attachment`) {
+				const rows = attachmentState.get(params.scopeId as string) ?? [];
+				const nextPriority = Number(params.nextPriority);
+				const isFloor = Boolean(params.isFloor);
+				if (nextPriority < -2147483648 || nextPriority > 2147483647) {
+					throw new Error(`Priority out of signed 32-bit bounds: ${nextPriority}`);
+				}
+				const targetRow = rows.find((r) => r.policyId === params.policyId && r.isFloor === isFloor);
+				if (!targetRow) throw new Error(`Attachment not found: ${String(params.policyId)}`);
+				const collision = rows.find(
+					(r) => r !== targetRow && r.isFloor === isFloor && r.priority === nextPriority,
+				);
+				if (collision) {
+					throw new Error(
+						`UNIQUE constraint failed: uq_type_availability_attachment_slot (${String(params.scopeId)}, ${isFloor}, ${nextPriority})`,
+					);
+				}
+				targetRow.priority = nextPriority;
+			}
 			return [];
 		}
 		if (sql.includes('COUNT(*)')) return [{ count: 0 }];
@@ -75,11 +134,19 @@ function setup(fixture: Fixture = {}) {
 				: [];
 		}
 		if (sql.includes(`FROM ${table('type_availability_policy_attachment')}`)) {
-			const match = (fixture.existingScopes ?? []).find(
-				(scope) => (scope.id ?? 'existing') === params.scopeId,
-			);
-			if (!match?.rules?.length) return [];
-			return [{ rules: JSON.stringify(match.rules), priority: 0 }];
+			const rows = attachmentState.get(params.scopeId as string) ?? [];
+			if (sql.includes('ORDER BY')) {
+				const isFloor = Boolean(params.isFloor);
+				return rows
+					.filter((r) => r.isFloor === isFloor)
+					.sort((a, b) => a.priority - b.priority)
+					.map((r) => ({ policyId: r.policyId, priority: r.priority }));
+			}
+			return rows.map((r) => ({
+				rules: JSON.stringify(r.rules),
+				priority: r.priority,
+				isFloor: r.isFloor,
+			}));
 		}
 
 		throw new Error(`Unexpected query: ${sql}`);
@@ -165,6 +232,7 @@ function setup(fixture: Fixture = {}) {
 		run,
 		runQuery,
 		statements,
+		updates,
 		dropped,
 		droppedColumns,
 		hasTableCalls,
@@ -514,6 +582,43 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000', () => {
 			await run();
 
 			expect(scopes().map((scope) => scope.kind)).toEqual(['credential-types']);
+		});
+
+		it('leaves rows already in their final slots untouched when renumbering', async () => {
+			const { run, updates, written } = setup({
+				policies: [policy('p1', 'allow', 'global', 'node', 'n8n-nodes-base.slack')],
+				existingScopes: [
+					{
+						id: 'existing-scope',
+						kind: 'node-types',
+						projectId: null,
+						attachments: [
+							{
+								policyId: 'keep-at-0',
+								priority: 0,
+								rules: [{ action: 'allow', selector: { kind: 'name', value: 'n8n-nodes-base.a' } }],
+							},
+							{
+								policyId: 'move-from-max',
+								priority: 2147483647,
+								rules: [{ action: 'allow', selector: { kind: 'name', value: 'n8n-nodes-base.b' } }],
+							},
+						],
+					},
+				],
+			});
+
+			await run();
+
+			const attachmentUpdates = updates.filter(
+				(u) => u.table === 'type_availability_policy_attachment',
+			);
+			// `keep-at-0` is already at target 0 and must not be updated.
+			expect(attachmentUpdates.every((u) => u.params.policyId === 'move-from-max')).toBe(true);
+			expect(attachmentUpdates.map((u) => u.params.nextPriority)).toEqual([2, 1]);
+			expect(written('type_availability_policy_attachment')).toEqual([
+				{ scopeId: 'existing-scope', policyId: expect.any(String), priority: 2 },
+			]);
 		});
 	});
 
