@@ -160,6 +160,18 @@ export class OidcService {
 		}
 	}
 
+	/**
+	 * Read-only initialization for execution-capable processes (e.g. queue workers)
+	 * that need OIDC client settings for lazy credential seeding without modifying
+	 * the shared authentication method setting.
+	 */
+	async initForSeeder() {
+		this.oidcConfig = await this.loadConfig(true);
+		if (this.oidcConfig.loginEnabled) {
+			await this.loadOpenIdClient();
+		}
+	}
+
 	private async loadOpenIdClient() {
 		if (!this.openidClient) {
 			this.openidClient = await import('openid-client');
@@ -1302,7 +1314,7 @@ export class OidcService {
 	}
 
 	private async broadcastReloadOIDCConfigurationCommand(): Promise<void> {
-		if (this.instanceSettings.isMultiMain) {
+		if (this.instanceSettings.isMultiMain || this.globalConfig.executions.mode === 'queue') {
 			const { Publisher } = await import('@n8n/backend-services');
 			await Container.get(Publisher).publishCommand({ command: 'reload-oidc-config' });
 		}

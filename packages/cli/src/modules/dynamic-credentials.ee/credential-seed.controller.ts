@@ -145,7 +145,9 @@ export class CredentialSeedController {
 			? await this.credentialsFinderService.findCredentialForUser(credentialId, user, [
 					'credential:update',
 				])
-			: await this.enterpriseCredentialsService.getOne(credentialId);
+			: await this.credentialsFinderService.findById(credentialId, {
+					includeSharedProject: true,
+				});
 
 		const isAuthorizedForServiceCaller =
 			user !== undefined || (credential !== null && this.isWithinServiceCallerScope(credential));

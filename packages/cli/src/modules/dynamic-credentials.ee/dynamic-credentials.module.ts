@@ -55,7 +55,7 @@ export class DynamicCredentialsModule implements ModuleInterface {
 		if (isExternalResolversEnabled() && Container.get(LicenseState).isOidcLicensed()) {
 			try {
 				const { OidcService } = await import('../sso-oidc/oidc.service.ee.js');
-				await Container.get(OidcService).init();
+				await Container.get(OidcService).initForSeeder();
 				const { OidcWebhookSeederService } = await import(
 					'../sso-oidc/services/oidc-webhook-seeder.service.js'
 				);

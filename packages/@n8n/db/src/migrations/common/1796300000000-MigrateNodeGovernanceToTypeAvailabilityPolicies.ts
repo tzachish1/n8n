@@ -499,22 +499,25 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 		const { escape, runQuery, parseJson } = ctx;
 		const column = escape.columnName;
 
-		if (plan.defaultAction === 'deny' && existingScope.defaultAction !== 'deny') {
+		if (
+			(plan.defaultAction === 'deny' && existingScope.defaultAction !== 'deny') ||
+			(plan.defaultAction === 'delegate' && existingScope.defaultAction === 'allow')
+		) {
 			await runQuery(
 				`UPDATE ${escape.tableName(SCOPE_TABLE)} SET ${column('defaultAction')} = :defaultAction WHERE ${column('id')} = :id`,
-				{ defaultAction: 'deny', id: existingScope.id },
+				{ defaultAction: plan.defaultAction, id: existingScope.id },
 			);
 			ctx.logger.warn(
-				`[${ctx.migrationName}] Tightened existing ${plan.kind} scope of ${plan.projectId ?? 'the instance'} from defaultAction="${existingScope.defaultAction}" to "deny" to preserve legacy governance block default.`,
+				`[${ctx.migrationName}] Tightened existing ${plan.kind} scope of ${plan.projectId ?? 'the instance'} from defaultAction="${existingScope.defaultAction}" to "${plan.defaultAction}" to preserve legacy governance block default.`,
 			);
 		}
 
 		if (plan.rules.length === 0) return 0;
 
 		const existingAttachments = await runQuery<
-			Array<{ rules: unknown; priority: number | string }>
+			Array<{ rules: unknown; priority: number | string; isFloor?: boolean | number }>
 		>(
-			`SELECT p.${column('rules')} AS rules, a.${column('priority')} AS priority
+			`SELECT p.${column('rules')} AS rules, a.${column('priority')} AS priority, a.${column('isFloor')} AS isFloor
 			FROM ${escape.tableName(ATTACHMENT_TABLE)} a
 			JOIN ${escape.tableName(POLICY_TABLE)} p ON p.${column('id')} = a.${column('policyId')}
 			WHERE a.${column('scopeId')} = :scopeId`,
@@ -522,12 +525,22 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 		);
 
 		const existingKeys = new Set<string>();
-		let minPriority = 0;
-		let maxPriority = -1;
+		let hasFloor = false;
+		let minFloorPriority = 0;
+		let hasNormal = false;
+		let minNormalPriority = 0;
+		let maxNormalPriority = -1;
 		for (const row of existingAttachments) {
 			const priority = Number(row.priority ?? 0);
-			if (existingAttachments.length > 0 && priority < minPriority) minPriority = priority;
-			if (priority > maxPriority) maxPriority = priority;
+			const isFloor = Boolean(row.isFloor);
+			if (isFloor) {
+				if (!hasFloor || priority < minFloorPriority) minFloorPriority = priority;
+				hasFloor = true;
+			} else {
+				if (!hasNormal || priority < minNormalPriority) minNormalPriority = priority;
+				if (!hasNormal || priority > maxNormalPriority) maxNormalPriority = priority;
+				hasNormal = true;
+			}
 			const parsedRules = parseJson<
 				Array<{ action?: string; selector?: { kind?: string; value?: string } }>
 			>(row.rules);
@@ -544,12 +557,13 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 		);
 		if (missingRules.length === 0) return 0;
 
-		// Attach legacy deny rules ahead of existing attachments so broader existing
-		// allows cannot shadow explicit legacy blocks; attach legacy allows after.
+		// Attach legacy deny rules ahead of existing attachments (in the floor tier if
+		// floor attachments exist) so broader allows cannot shadow explicit legacy blocks;
+		// attach legacy allows after existing normal attachments.
 		const missingDenyRules = missingRules.filter((rule) => rule.action === 'deny');
 		const missingAllowRules = missingRules.filter((rule) => rule.action !== 'deny');
 
-		const attachRules = async (rules: PolicyRule[], priority: number) => {
+		const attachRules = async (rules: PolicyRule[], priority: number, isFloor: boolean) => {
 			if (rules.length === 0) return;
 			const policyId = generateNanoId();
 			await runQuery(
@@ -563,15 +577,38 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 				},
 			);
 
-			await runQuery(
-				`INSERT INTO ${escape.tableName(ATTACHMENT_TABLE)} (${column('scopeId')}, ${column('policyId')}, ${column('priority')})
-				VALUES (:scopeId, :policyId, :priority)`,
-				{ scopeId: existingScope.id, policyId, priority },
-			);
+			if (isFloor) {
+				await runQuery(
+					`INSERT INTO ${escape.tableName(ATTACHMENT_TABLE)} (${column('scopeId')}, ${column('policyId')}, ${column('priority')}, ${column('isFloor')})
+					VALUES (:scopeId, :policyId, :priority, :isFloor)`,
+					{ scopeId: existingScope.id, policyId, priority, isFloor: true },
+				);
+			} else {
+				await runQuery(
+					`INSERT INTO ${escape.tableName(ATTACHMENT_TABLE)} (${column('scopeId')}, ${column('policyId')}, ${column('priority')})
+					VALUES (:scopeId, :policyId, :priority)`,
+					{ scopeId: existingScope.id, policyId, priority },
+				);
+			}
 		};
 
-		await attachRules(missingDenyRules, minPriority - 1);
-		await attachRules(missingAllowRules, maxPriority + 1);
+		if (missingDenyRules.length > 0) {
+			if (hasFloor) {
+				await attachRules(missingDenyRules, minFloorPriority - 1, true);
+			} else {
+				const denyPriority = hasNormal ? minNormalPriority - 1 : 0;
+				await attachRules(missingDenyRules, denyPriority, false);
+				if (!hasNormal) {
+					maxNormalPriority = denyPriority;
+					hasNormal = true;
+				}
+			}
+		}
+
+		if (missingAllowRules.length > 0) {
+			const allowPriority = hasNormal ? maxNormalPriority + 1 : 0;
+			await attachRules(missingAllowRules, allowPriority, false);
+		}
 
 		return missingRules.length;
 	}

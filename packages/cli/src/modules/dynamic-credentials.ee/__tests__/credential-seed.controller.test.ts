@@ -102,7 +102,7 @@ describe('CredentialSeedController', () => {
 				isResolvable: true,
 				resolverId: 'resolver-123',
 			});
-			enterpriseCredentialsService.getOne.mockResolvedValue(derivedCredential);
+			credentialsFinderService.findById.mockResolvedValue(derivedCredential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
 
 			const result = await controller.seedCredential(
@@ -115,13 +115,15 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('seeds with a single Graph-audience token (no identityToken)', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
+			credentialsFinderService.findById.mockResolvedValue(oauth2Credential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
 
 			const result = await controller.seedCredential(buildReq(validBody), buildRes());
 
 			expect(result).toEqual({ ok: true });
-			expect(enterpriseCredentialsService.getOne).toHaveBeenCalledWith('cred-456');
+			expect(credentialsFinderService.findById).toHaveBeenCalledWith('cred-456', {
+				includeSharedProject: true,
+			});
 			expect(resolverRepository.findOneBy).toHaveBeenCalledWith({ id: 'resolver-123' });
 			expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(1);
 			expect(oauthService.saveDynamicCredential).toHaveBeenCalledWith(
@@ -142,7 +144,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('uses identityToken (when provided) as the resolver identity', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
+			credentialsFinderService.findById.mockResolvedValue(oauth2Credential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
 
 			const body = {
@@ -168,7 +170,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('merges extraTokenFields into the stored oauthTokenData', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
+			credentialsFinderService.findById.mockResolvedValue(oauth2Credential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
 
 			await controller.seedCredential(
@@ -190,7 +192,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('keeps the token fields when extraTokenFields contains the same keys', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
+			credentialsFinderService.findById.mockResolvedValue(oauth2Credential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
 
 			await controller.seedCredential(
@@ -212,7 +214,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('merges caller-provided metadata on top of source/enrolledAt', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
+			credentialsFinderService.findById.mockResolvedValue(oauth2Credential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
 
 			await controller.seedCredential(
@@ -229,7 +231,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('keeps source and enrolledAt fixed when caller metadata sets them', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
+			credentialsFinderService.findById.mockResolvedValue(oauth2Credential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
 
 			await controller.seedCredential(
@@ -249,7 +251,7 @@ describe('CredentialSeedController', () => {
 			const promise = controller.seedCredential(buildReq(bad), buildRes());
 			await expect(promise).rejects.toThrow(BadRequestError);
 			await expect(promise).rejects.toThrow(/userAccessToken/);
-			expect(enterpriseCredentialsService.getOne).not.toHaveBeenCalled();
+			expect(credentialsFinderService.findById).not.toHaveBeenCalled();
 		});
 
 		const expectCredentialNotFound = async (promise: Promise<unknown>) => {
@@ -259,7 +261,7 @@ describe('CredentialSeedController', () => {
 		};
 
 		it('throws NotFoundError when credential does not exist', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(null);
+			credentialsFinderService.findById.mockResolvedValue(null);
 
 			await expectCredentialNotFound(
 				controller.seedCredential(buildReq(validBody, 'missing'), buildRes()),
@@ -267,7 +269,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('throws the same NotFoundError when credential is not marked as dynamic', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(
+			credentialsFinderService.findById.mockResolvedValue(
 				mock<CredentialsEntity>({
 					id: 'cred-456',
 					type: 'microsoftOutlookOAuth2Api',
@@ -280,7 +282,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('throws the same NotFoundError when credential is not OAuth2', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(
+			credentialsFinderService.findById.mockResolvedValue(
 				mock<CredentialsEntity>({
 					id: 'cred-456',
 					type: 'httpBasicAuth',
@@ -293,7 +295,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('throws the same NotFoundError when the credential uses a different resolver', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(
+			credentialsFinderService.findById.mockResolvedValue(
 				mock<CredentialsEntity>({
 					id: 'cred-456',
 					type: 'microsoftOutlookOAuth2Api',
@@ -307,7 +309,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('throws NotFoundError when the credential resolver does not exist', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
+			credentialsFinderService.findById.mockResolvedValue(oauth2Credential);
 			resolverRepository.findOneBy.mockResolvedValue(null);
 
 			const promise = controller.seedCredential(buildReq(validBody), buildRes());
@@ -316,7 +318,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('returns a generic BadRequestError for a CredentialStorageError', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
+			credentialsFinderService.findById.mockResolvedValue(oauth2Credential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
 			oauthService.saveDynamicCredential.mockRejectedValueOnce(
 				new CredentialStorageError('Failed to store dynamic credentials data for "Outlook"'),
@@ -328,7 +330,7 @@ describe('CredentialSeedController', () => {
 		});
 
 		it('hides unexpected errors behind a generic BadRequestError', async () => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
+			credentialsFinderService.findById.mockResolvedValue(oauth2Credential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
 			oauthService.saveDynamicCredential.mockRejectedValueOnce(new Error('cipher key unavailable'));
 
@@ -351,17 +353,17 @@ describe('CredentialSeedController', () => {
 				sessionUser,
 				['credential:update'],
 			);
-			expect(enterpriseCredentialsService.getOne).not.toHaveBeenCalled();
+			expect(credentialsFinderService.findById).not.toHaveBeenCalled();
 		});
 
 		it('throws the same NotFoundError when the session user cannot update the credential', async () => {
 			credentialsFinderService.findCredentialForUser.mockResolvedValue(null);
-			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
+			credentialsFinderService.findById.mockResolvedValue(oauth2Credential);
 
 			const promise = controller.seedCredential(buildSessionReq(validBody), buildRes());
 			await expect(promise).rejects.toThrow(NotFoundError);
 			await expect(promise).rejects.toThrow(/^Credential not found$/);
-			expect(enterpriseCredentialsService.getOne).not.toHaveBeenCalled();
+			expect(credentialsFinderService.findById).not.toHaveBeenCalled();
 			expect(oauthService.saveDynamicCredential).not.toHaveBeenCalled();
 		});
 	});
@@ -391,7 +393,7 @@ describe('CredentialSeedController', () => {
 			});
 
 		beforeEach(() => {
-			enterpriseCredentialsService.getOne.mockResolvedValue(unboundCredential);
+			credentialsFinderService.findById.mockResolvedValue(unboundCredential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
 		});
 
