@@ -34,7 +34,8 @@ export function azureApimCredentialProperties(): INodeProperties[] {
 			default: {},
 			placeholder: 'Add Query Parameter',
 			displayOptions: { show: { useApim: [true] } },
-			description: 'Query parameters to send with every model request, e.g. subscription-key',
+			description:
+				'Query parameters to send with every model request (e.g. region). Avoid putting secrets in query parameters because gateways and proxies can log URLs; use APIM Headers (such as Ocp-Apim-Subscription-Key) for authentication keys.',
 			options: [
 				{
 					name: 'params',
@@ -45,7 +46,7 @@ export function azureApimCredentialProperties(): INodeProperties[] {
 							name: 'name',
 							type: 'string',
 							default: '',
-							placeholder: 'subscription-key',
+							placeholder: 'region',
 						},
 						{
 							displayName: 'Value',

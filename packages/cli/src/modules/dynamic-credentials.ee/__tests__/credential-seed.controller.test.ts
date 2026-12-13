@@ -413,7 +413,10 @@ describe('CredentialSeedController', () => {
 			await expect(controller.seedCredential(buildReq(validBody), buildRes())).resolves.toEqual({
 				ok: true,
 			});
-			expect(workflowRepository.findByIds).toHaveBeenCalledWith(['wf-1'], { fields: ['nodes'] });
+			expect(workflowRepository.findByIds).toHaveBeenCalledWith(['wf-1'], {
+				fields: ['nodes'],
+				relations: ['activeVersion'],
+			});
 		});
 
 		it('throws the same NotFoundError when no workflow with that resolver uses the credential', async () => {

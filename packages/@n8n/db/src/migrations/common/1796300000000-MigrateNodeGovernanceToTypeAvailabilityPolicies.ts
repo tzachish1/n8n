@@ -496,17 +496,21 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 		existingScope: { id: string; defaultAction: Action },
 		plan: ScopePlan,
 	): Promise<number> {
+		const { escape, runQuery, parseJson } = ctx;
+		const column = escape.columnName;
+
 		if (plan.defaultAction === 'deny' && existingScope.defaultAction !== 'deny') {
+			await runQuery(
+				`UPDATE ${escape.tableName(SCOPE_TABLE)} SET ${column('defaultAction')} = :defaultAction WHERE ${column('id')} = :id`,
+				{ defaultAction: 'deny', id: existingScope.id },
+			);
 			ctx.logger.warn(
-				`[${ctx.migrationName}] Existing ${plan.kind} scope of ${plan.projectId ?? 'the instance'} has defaultAction="${existingScope.defaultAction}" ` +
-					'while legacy governance defaulted to "block"; review the scope default action.',
+				`[${ctx.migrationName}] Tightened existing ${plan.kind} scope of ${plan.projectId ?? 'the instance'} from defaultAction="${existingScope.defaultAction}" to "deny" to preserve legacy governance block default.`,
 			);
 		}
 
 		if (plan.rules.length === 0) return 0;
 
-		const { escape, runQuery, parseJson } = ctx;
-		const column = escape.columnName;
 		const existingAttachments = await runQuery<
 			Array<{ rules: unknown; priority: number | string }>
 		>(
@@ -518,9 +522,11 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 		);
 
 		const existingKeys = new Set<string>();
+		let minPriority = 0;
 		let maxPriority = -1;
 		for (const row of existingAttachments) {
 			const priority = Number(row.priority ?? 0);
+			if (existingAttachments.length > 0 && priority < minPriority) minPriority = priority;
 			if (priority > maxPriority) maxPriority = priority;
 			const parsedRules = parseJson<
 				Array<{ action?: string; selector?: { kind?: string; value?: string } }>
@@ -538,23 +544,34 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 		);
 		if (missingRules.length === 0) return 0;
 
-		const policyId = generateNanoId();
-		await runQuery(
-			`INSERT INTO ${escape.tableName(POLICY_TABLE)} (${column('id')}, ${column('kind')}, ${column('rules')}, ${column('updatedBy')})
-			VALUES (:id, :kind, :rules, :updatedBy)`,
-			{
-				id: policyId,
-				kind: plan.kind,
-				rules: JSON.stringify(missingRules),
-				updatedBy: UPDATED_BY,
-			},
-		);
+		// Attach legacy deny rules ahead of existing attachments so broader existing
+		// allows cannot shadow explicit legacy blocks; attach legacy allows after.
+		const missingDenyRules = missingRules.filter((rule) => rule.action === 'deny');
+		const missingAllowRules = missingRules.filter((rule) => rule.action !== 'deny');
 
-		await runQuery(
-			`INSERT INTO ${escape.tableName(ATTACHMENT_TABLE)} (${column('scopeId')}, ${column('policyId')}, ${column('priority')})
-			VALUES (:scopeId, :policyId, :priority)`,
-			{ scopeId: existingScope.id, policyId, priority: maxPriority + 1 },
-		);
+		const attachRules = async (rules: PolicyRule[], priority: number) => {
+			if (rules.length === 0) return;
+			const policyId = generateNanoId();
+			await runQuery(
+				`INSERT INTO ${escape.tableName(POLICY_TABLE)} (${column('id')}, ${column('kind')}, ${column('rules')}, ${column('updatedBy')})
+				VALUES (:id, :kind, :rules, :updatedBy)`,
+				{
+					id: policyId,
+					kind: plan.kind,
+					rules: JSON.stringify(rules),
+					updatedBy: UPDATED_BY,
+				},
+			);
+
+			await runQuery(
+				`INSERT INTO ${escape.tableName(ATTACHMENT_TABLE)} (${column('scopeId')}, ${column('policyId')}, ${column('priority')})
+				VALUES (:scopeId, :policyId, :priority)`,
+				{ scopeId: existingScope.id, policyId, priority },
+			);
+		};
+
+		await attachRules(missingDenyRules, minPriority - 1);
+		await attachRules(missingAllowRules, maxPriority + 1);
 
 		return missingRules.length;
 	}

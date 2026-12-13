@@ -112,7 +112,7 @@ N8N_DYNAMIC_CREDENTIALS_CORS_ALLOW_CREDENTIALS=false
 
 Restart n8n after setting these variables.
 
-**License check (fork only):** If your fork doesn't have an enterprise license with `feat:dynamicCredentials`, you may need to modify `LicenseState.isDynamicCredentialsLicensed()` in `packages/@n8n/backend-common/src/license-state.ts` to return `true`.
+**License requirement:** Dynamic Credentials requires an enterprise license with the `feat:dynamicCredentials` entitlement. The module registry checks `isLicensed('feat:dynamicCredentials')` before mounting the resolver and seed controllers; `N8N_ENV_FEAT_DYNAMIC_CREDENTIALS=true` enables external resolver functionality only after the licensed module initializes.
 
 ### Step 2: Create a Credential Resolver
 

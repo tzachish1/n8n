@@ -848,12 +848,32 @@ export class OidcService {
 		if (!jwksUri || !issuer || !clientId) return undefined;
 
 		try {
-			const jwks = await this.fetchJwks(jwksUri);
 			const { createLocalJWKSet, jwtVerify } = await import('jose');
-			const { payload } = await jwtVerify(token, createLocalJWKSet(jwks), {
-				issuer,
-				audience: [clientId, `api://${clientId}`],
-			});
+			const verify = async (jwks: import('jose').JSONWebKeySet) =>
+				(
+					await jwtVerify(token, createLocalJWKSet(jwks), {
+						issuer,
+						audience: [clientId, `api://${clientId}`],
+					})
+				).payload;
+
+			const jwks = await this.fetchJwks(jwksUri);
+			let payload: unknown;
+			try {
+				payload = await verify(jwks);
+			} catch (error) {
+				if (
+					typeof error !== 'object' ||
+					error === null ||
+					!('code' in error) ||
+					error.code !== 'ERR_JWKS_NO_MATCHING_KEY'
+				) {
+					throw error;
+				}
+				const refreshed = await this.refreshJwks(jwksUri);
+				if (!refreshed) throw error;
+				payload = await verify(refreshed);
+			}
 			return isRecord(payload) ? payload : undefined;
 		} catch (error) {
 			this.logger.debug('OIDC: access token verification failed; skipping access token claims', {
@@ -863,9 +883,13 @@ export class OidcService {
 		}
 	}
 
-	private async fetchJwks(jwksUri: string): Promise<import('jose').JSONWebKeySet> {
+	private jwksRefreshInFlight?: { uri: string; promise: Promise<import('jose').JSONWebKeySet> };
+	private lastJwksRefreshAt = 0;
+
+	private async fetchJwks(jwksUri: string, forceRefresh = false): Promise<import('jose').JSONWebKeySet> {
 		const now = Date.now();
 		if (
+			!forceRefresh &&
 			this.jwksCache &&
 			this.jwksCache.uri === jwksUri &&
 			now - this.jwksCache.fetchedAt < JWKS_CACHE_TTL_MS
@@ -873,16 +897,38 @@ export class OidcService {
 			return this.jwksCache.jwks;
 		}
 
-		const customFetch = this.outboundHttp
-			.transport({ useDefaultSsrfPolicy: 'unsafe' })
-			.asCustomFetch();
-		const response = await customFetch(jwksUri);
-		if (!response.ok) {
-			throw new Error(`Failed to fetch JWKS (${response.status})`);
+		if (this.jwksRefreshInFlight?.uri === jwksUri) {
+			return await this.jwksRefreshInFlight.promise;
 		}
-		const jwks = (await response.json()) as import('jose').JSONWebKeySet;
-		this.jwksCache = { uri: jwksUri, jwks, fetchedAt: now };
-		return jwks;
+
+		const fetchPromise = (async () => {
+			const customFetch = this.outboundHttp.transport().asCustomFetch();
+			const response = await customFetch(jwksUri);
+			if (!response.ok) {
+				throw new Error(`Failed to fetch JWKS (${response.status})`);
+			}
+			const jwks = (await response.json()) as import('jose').JSONWebKeySet;
+			this.jwksCache = { uri: jwksUri, jwks, fetchedAt: Date.now() };
+			return jwks;
+		})();
+
+		this.jwksRefreshInFlight = { uri: jwksUri, promise: fetchPromise };
+		try {
+			return await fetchPromise;
+		} finally {
+			if (this.jwksRefreshInFlight?.promise === fetchPromise) {
+				this.jwksRefreshInFlight = undefined;
+			}
+		}
+	}
+
+	private async refreshJwks(jwksUri: string): Promise<import('jose').JSONWebKeySet | undefined> {
+		const now = Date.now();
+		if (this.jwksCache?.uri === jwksUri && now - this.lastJwksRefreshAt < 10_000) {
+			return undefined;
+		}
+		this.lastJwksRefreshAt = now;
+		return await this.fetchJwks(jwksUri, true);
 	}
 
 	/**
@@ -1200,9 +1246,10 @@ export class OidcService {
 				const workflowIds = bound.map(({ id }) => id);
 				const workflows = await this.workflowRepository.findByIds(workflowIds, {
 					fields: ['nodes'],
+					relations: ['activeVersion'],
 				});
-				for (const { nodes } of workflows) {
-					for (const node of nodes ?? []) {
+				for (const { nodes, activeVersion } of workflows) {
+					for (const node of [...(nodes ?? []), ...(activeVersion?.nodes ?? [])]) {
 						for (const { id } of Object.values(node.credentials ?? {})) {
 							if (!id) continue;
 							let resolvers = bindings.get(id);

@@ -728,7 +728,10 @@ export class WorkflowRepository extends BaseRepository<WorkflowEntity> {
 		});
 	}
 
-	async findByIds(workflowIds: string[], { fields }: { fields?: string[] } = {}) {
+	async findByIds(
+		workflowIds: string[],
+		{ fields, relations }: { fields?: string[]; relations?: string[] } = {},
+	) {
 		if (workflowIds.length === 0) {
 			return [];
 		}
@@ -741,6 +744,9 @@ export class WorkflowRepository extends BaseRepository<WorkflowEntity> {
 
 			if (fields?.length) {
 				options.select = [...new Set(['id', ...fields])] as FindOptionsSelect<WorkflowEntity>;
+			}
+			if (relations?.length) {
+				options.relations = relations;
 			}
 
 			for (const workflow of await this.find(options)) workflows.set(workflow.id, workflow);

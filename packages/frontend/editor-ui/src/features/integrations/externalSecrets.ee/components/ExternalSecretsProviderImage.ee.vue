@@ -19,7 +19,7 @@ const image = computed(() => ({ doppler, infisical, vault })[provider.name]);
 </script>
 
 <template>
-	<Akeyless v-if="provider.name === 'akeyless'" />
+	<Akeyless v-if="provider.name === 'akeyless'" aria-hidden="true" />
 	<AwsSecretsManager v-else-if="provider.name === 'awsSecretsManager'" />
 	<AzureKeyVault v-else-if="provider.name === 'azureKeyVault'" />
 	<GcpSecretsManager v-else-if="provider.name === 'gcpSecretsManager'" />

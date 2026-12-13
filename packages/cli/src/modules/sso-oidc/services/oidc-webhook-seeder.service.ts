@@ -287,6 +287,7 @@ export class OidcWebhookSeederService implements ILazySeedProvider {
 			return fail(errorText(error));
 		}
 		if (!graphTokens) return fail('OBO exchange returned no tokens');
+		if (!graphTokens.refresh_token) return fail('OBO exchange omitted refresh_token');
 
 		let resolved: { user: Person; provisioned: boolean } | undefined;
 		try {

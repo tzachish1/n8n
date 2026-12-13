@@ -70,9 +70,6 @@ export class GraphTokenExchanger {
 		outboundHttp: OutboundHttp,
 	) {
 		this.http = outboundHttp.requests({
-			// The token endpoint comes from the admin-configured discovery document, which
-			// may point at an internal IdP. The OIDC login reaches it with the same policy.
-			useDefaultSsrfPolicy: 'unsafe',
 			timeout: OBO_REQUEST_TIMEOUT,
 		});
 	}
@@ -123,6 +120,7 @@ export class GraphTokenExchanger {
 				json: true,
 				returnFullResponse: true,
 				ignoreHttpStatusErrors: true,
+				disableFollowRedirect: true,
 			});
 		} catch (error) {
 			return this.failExchange(

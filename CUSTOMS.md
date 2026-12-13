@@ -178,7 +178,7 @@ conflicts. `.github/` is byte-identical to the upstream tag. The old state is in
 - Tests: `__tests__/credential-seed.controller.test.ts`, `packages/cli/test/integration/dynamic-credentials.ee/credential-seed.api.test.ts`
 
 **Behaviour**
-- The caller needs session credential access to the target credential. The resolver binding is validated (the credential must be bound to the resolver in the request).
+- Session callers need `credential:update` access to the target credential. Server-to-server (sessionless) callers must supply the configured `N8N_DYNAMIC_CREDENTIALS_ENDPOINT_AUTH_TOKEN` (if unset, sessionless calls are rejected) and are restricted to any configured project/credential allowlist (`N8N_DYNAMIC_CREDENTIALS_SEED_ALLOWED_PROJECTS` / `N8N_DYNAMIC_CREDENTIALS_SEED_ALLOWED_CREDENTIALS`). The resolver binding is validated (the credential must be bound to the resolver in the request).
 - A missing credential, a missing binding and a denied caller all return the same 404 body. The response does not reveal which case happened.
 - Check `dynamic-credentials.module.ts` for literal conflict markers after each cherry-pick (this broke once).
 - See `Credential-Seeding-Guide.md` for request shapes.

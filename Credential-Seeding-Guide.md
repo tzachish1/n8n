@@ -154,9 +154,12 @@ Two things to internalise from the diagram:
 # Required
 N8N_ENV_FEAT_DYNAMIC_CREDENTIALS=true
 
-# Strongly recommended: the static-token gate for the seed/authorize/revoke
-# endpoints. Without this, anyone who can reach the n8n REST surface from
-# inside your network can seed credentials.
+# Required for server-to-server (sessionless) calls to /seed, /authorize, and
+# /revoke. Session callers must have credential:update access on the target
+# credential; sessionless callers must present this shared token and are scoped
+# by N8N_DYNAMIC_CREDENTIALS_SEED_ALLOWED_PROJECTS / _CREDENTIALS when set.
+# Leaving this unset disables sessionless calls (the middleware rejects them).
+# Protect this shared token as a high-privilege secret.
 N8N_DYNAMIC_CREDENTIALS_ENDPOINT_AUTH_TOKEN=<long random string>
 
 # Optional CORS settings -- only relevant if a browser will call /seed
@@ -165,9 +168,16 @@ N8N_DYNAMIC_CREDENTIALS_CORS_ORIGIN=https://your-auth-backend.example.com
 N8N_DYNAMIC_CREDENTIALS_CORS_ALLOW_CREDENTIALS=false
 ```
 
-Restart all n8n processes. Confirm the module loaded with
-`GET /rest/credential-resolvers/types` -- it returns `[]` only if the module
-failed to mount.
+Restart all n8n processes. Confirm the module loaded either via **Settings > Credential Resolvers** in the UI or with an authenticated session that has `credentialResolver:list` scope:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" <n8n>/rest/credential-resolvers/types \
+  -H "Cookie: n8n-auth=<owner-session>"
+```
+
+- `200` with a non-empty JSON array: module is mounted and ready.
+- `401` / `403`: session is missing or lacks `credentialResolver:list` scope.
+- `404`: the dynamic-credentials module did not mount (check license entitlement and `N8N_ENV_FEAT_DYNAMIC_CREDENTIALS`).
 
 ### Step 2: Register the OAuth2 resolver
 

@@ -147,6 +147,9 @@ export class CredentialSeedController {
 				])
 			: await this.enterpriseCredentialsService.getOne(credentialId);
 
+		const isAuthorizedForServiceCaller =
+			user !== undefined || (credential !== null && this.isWithinServiceCallerScope(credential));
+
 		const parentTypes = credential
 			? (this.credentialTypes.getParentTypes(credential.type) ?? [])
 			: [];
@@ -155,6 +158,7 @@ export class CredentialSeedController {
 
 		const seedable =
 			credential !== null &&
+			isAuthorizedForServiceCaller &&
 			credential.isResolvable &&
 			isOAuth2Type &&
 			(await this.isBoundToResolver(credential, resolverId));
@@ -169,6 +173,35 @@ export class CredentialSeedController {
 		}
 
 		return credential;
+	}
+
+	/**
+	 * Enforces operator-configured credential/project allowlists for sessionless
+	 * service-token callers when either env var is set.
+	 */
+	private isWithinServiceCallerScope(credential: CredentialsEntity): boolean {
+		const parseList = (raw: string | undefined) =>
+			new Set(
+				(raw ?? '')
+					.split(',')
+					.map((v) => v.trim())
+					.filter(Boolean),
+			);
+
+		const allowedCredentials = parseList(
+			process.env.N8N_DYNAMIC_CREDENTIALS_SEED_ALLOWED_CREDENTIALS,
+		);
+		const allowedProjects = parseList(process.env.N8N_DYNAMIC_CREDENTIALS_SEED_ALLOWED_PROJECTS);
+
+		if (allowedCredentials.size === 0 && allowedProjects.size === 0) return true;
+		if (allowedCredentials.has(credential.id)) return true;
+		if (
+			allowedProjects.size > 0 &&
+			(credential.shared ?? []).some((share) => allowedProjects.has(share.projectId))
+		) {
+			return true;
+		}
+		return false;
 	}
 
 	/**
@@ -188,10 +221,10 @@ export class CredentialSeedController {
 
 		const workflows = await this.workflowRepository.findByIds(
 			bound.map(({ id }) => id),
-			{ fields: ['nodes'] },
+			{ fields: ['nodes'], relations: ['activeVersion'] },
 		);
-		return workflows.some(({ nodes }) =>
-			(nodes ?? []).some((node) =>
+		return workflows.some(({ nodes, activeVersion }) =>
+			[...(nodes ?? []), ...(activeVersion?.nodes ?? [])].some((node) =>
 				Object.values(node.credentials ?? {}).some(({ id }) => id === credential.id),
 			),
 		);

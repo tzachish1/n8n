@@ -63,9 +63,8 @@ describe('GraphTokenExchanger', () => {
 		exchanger = new GraphTokenExchanger(globalConfig, eventService, logger, outboundHttp);
 	});
 
-	it('builds its client with the login flow SSRF policy and a timeout', () => {
+	it('builds its client with the default SSRF policy and a timeout', () => {
 		expect(outboundHttp.requests).toHaveBeenCalledWith({
-			useDefaultSsrfPolicy: 'unsafe',
 			timeout: expect.any(Number),
 		});
 	});

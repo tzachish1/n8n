@@ -22,7 +22,7 @@ const image = computed(() => {
 </script>
 
 <template>
-	<Akeyless v-if="provider.type === 'akeyless'" />
+	<Akeyless v-if="provider.type === 'akeyless'" aria-hidden="true" />
 	<AwsSecretsManager v-else-if="provider.type === 'awsSecretsManager'" />
 	<AzureKeyVault v-else-if="provider.type === 'azureKeyVault'" />
 	<GcpSecretsManager v-else-if="provider.type === 'gcpSecretsManager'" />

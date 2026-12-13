@@ -353,9 +353,7 @@ export class AkeylessProvider extends SecretsProvider {
 			item_type: i.item_type.toLowerCase().replace(/_/g, '-'),
 		}));
 
-		const staticItems = normalizedItems.filter(
-			(i) => i.item_type === 'static-secret' || i.item_type === 'classic-key',
-		);
+		const staticItems = normalizedItems.filter((i) => i.item_type === 'static-secret');
 		const rotatedItems = normalizedItems.filter((i) => i.item_type === 'rotated-secret');
 
 		const secrets: Record<string, string | IDataObject> = {};

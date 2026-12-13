@@ -499,19 +499,14 @@ describe('OidcWebhookSeederService', () => {
 			await expect(resolveTokenEndpoint()).resolves.toBe('https://login.example.com/token');
 		});
 
-		it('omits refresh_token when the OBO response has none', async () => {
+		it('rejects an access-token-only OBO response without storing an entry', async () => {
 			graphTokenExchanger.exchange.mockResolvedValue({ ...graphTokens, refresh_token: undefined });
 
-			await service.tryLazySeed(buildRequest());
-
-			const [, data] = oauthService.saveDynamicCredential.mock.calls[0];
-			expect(data).toEqual({
-				oauthTokenData: {
-					access_token: 'graph-access-token',
-					token_type: 'Bearer',
-					expires_in: 3599,
-				},
+			await expect(service.tryLazySeed(buildRequest())).resolves.toEqual({
+				seeded: false,
+				reason: 'lazy_seed_obo_failed',
 			});
+			expect(oauthService.saveDynamicCredential).not.toHaveBeenCalled();
 		});
 
 		it('reports a failure when the credential is no longer resolvable', async () => {
