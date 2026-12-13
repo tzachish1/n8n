@@ -239,34 +239,43 @@ function planKind(kind: Kind, buckets: KindBuckets, data: LegacyData): ScopePlan
 }
 
 /** Pure translation of the legacy configuration into the scopes upstream stores. */
-function buildScopePlans(data: LegacyData): { plans: ScopePlan[]; warnings: string[] } {
+function buildScopePlans(data: LegacyData): {
+	plans: ScopePlan[];
+	warnings: string[];
+	unrepresentableProjectAllowOverrides: string[];
+} {
 	const warnings: string[] = [];
+	const unrepresentableProjectAllowOverrides: string[] = [];
 	const buckets = bucketPolicies(data);
 
 	if (data.globalDefault === 'block') {
 		for (const [projectId, value] of [...data.projectDefaults].sort()) {
 			if (value === 'allow') {
+				unrepresentableProjectAllowOverrides.push(projectId);
 				warnings.push(
-					`Project ${projectId} overrode the global "block" default with "allow". A project cannot widen an instance default, so it stays denied unless a type is allowed explicitly`,
+					`Project ${projectId} overrode the global "block" default with "allow". ` +
+						'Type availability policies cannot widen an instance "block" default via a bare project "allow" default; ' +
+						'explicitly allow required node types on this project before dropping legacy governance data.',
 				);
 			}
 		}
 	}
 
 	const plans = KINDS.flatMap((kind) => planKind(kind, buckets[kind], data));
-	return { plans, warnings };
+	return { plans, warnings, unrepresentableProjectAllowOverrides };
 }
 
 /**
- * Moves the legacy node governance configuration into type availability policies, then removes
- * the legacy tables, the `project.governanceDefaultBehavior` column and the default behavior
- * settings.
+ * Copies the legacy node governance configuration into upstream type availability policies.
  *
- * Irreversible: the legacy rows, access requests included, are dropped, so a `down()` could only
- * recreate empty tables. Personal projects are skipped, because upstream only allows policies on
- * team projects. A scope that already exists for a kind and project is left as it is.
+ * Non-destructive during this release: legacy tables, `project.governanceDefaultBehavior`,
+ * and legacy settings are intentionally kept intact so older fork instances running during
+ * a rolling upgrade continue to work until drained, and so operators can inspect any
+ * unrepresentable project-level overrides. Schedule destructive cleanup in the next release.
  *
- * The legacy data is a few hundred rows at most, so it is planned in memory.
+ * Personal projects are skipped, because upstream only allows policies on team projects.
+ * When a scope already exists for a kind and project, missing legacy rules are attached
+ * to it so existing scopes do not lose legacy restrictions.
  */
 export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 	implements IrreversibleMigration
@@ -276,15 +285,20 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 
 		if (schema.policies || schema.projectColumn) {
 			const data = await this.readLegacyData(ctx, schema);
-			const { plans, warnings } = buildScopePlans(data);
+			const { plans, warnings, unrepresentableProjectAllowOverrides } = buildScopePlans(data);
 			warnings.forEach((warning) => ctx.logger.warn(`[${ctx.migrationName}] ${warning}`));
 
 			await this.writePlans(ctx, plans);
 			await this.logDiscardedRows(ctx, schema);
-		}
 
-		await this.deleteLegacySettings(ctx);
-		await this.dropLegacySchema(ctx, schema);
+			if (unrepresentableProjectAllowOverrides.length > 0) {
+				ctx.logger.warn(
+					`[${ctx.migrationName}] Preserving legacy governance tables and settings; ` +
+						`${unrepresentableProjectAllowOverrides.length} project(s) had an unrepresentable "allow" override over a global "block" default: ` +
+						unrepresentableProjectAllowOverrides.join(', '),
+				);
+			}
+		}
 	}
 
 	private async detectLegacySchema({ queryRunner, tablePrefix }: MigrationContext) {
@@ -422,12 +436,22 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 
 	private async writePlans(ctx: MigrationContext, plans: ScopePlan[]) {
 		let written = 0;
+		let merged = 0;
 
 		for (const plan of plans) {
-			if (await this.scopeExists(ctx, plan)) {
-				ctx.logger.info(
-					`[${ctx.migrationName}] Keeping the existing ${plan.kind} scope of ${plan.projectId ?? 'the instance'}`,
-				);
+			const existingScope = await this.findExistingScope(ctx, plan);
+			if (existingScope) {
+				const added = await this.mergeMissingRulesIntoScope(ctx, existingScope, plan);
+				if (added > 0) {
+					merged++;
+					ctx.logger.info(
+						`[${ctx.migrationName}] Attached ${added} missing legacy rule(s) to the existing ${plan.kind} scope of ${plan.projectId ?? 'the instance'}`,
+					);
+				} else {
+					ctx.logger.info(
+						`[${ctx.migrationName}] Keeping the existing ${plan.kind} scope of ${plan.projectId ?? 'the instance'}`,
+					);
+				}
 				continue;
 			}
 
@@ -436,21 +460,103 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 			written++;
 		}
 
-		ctx.logger.info(`[${ctx.migrationName}] Created ${written} type availability policy scope(s)`);
+		ctx.logger.info(
+			`[${ctx.migrationName}] Created ${written} type availability policy scope(s) and merged legacy rules into ${merged} existing scope(s)`,
+		);
 	}
 
-	private async scopeExists({ escape, runQuery }: MigrationContext, plan: ScopePlan) {
+	private async findExistingScope(
+		{ escape, runQuery }: MigrationContext,
+		plan: ScopePlan,
+	): Promise<{ id: string; defaultAction: Action } | null> {
 		const projectFilter =
 			plan.projectId === null
 				? `${escape.columnName('projectId')} IS NULL`
 				: `${escape.columnName('projectId')} = :projectId`;
 
-		const rows = await runQuery<unknown[]>(
-			`SELECT ${escape.columnName('id')} FROM ${escape.tableName(SCOPE_TABLE)}
+		const rows = await runQuery<Array<{ id: string; defaultAction?: Action }>>(
+			`SELECT ${escape.columnName('id')}, ${escape.columnName('defaultAction')} FROM ${escape.tableName(SCOPE_TABLE)}
 			WHERE ${escape.columnName('kind')} = :kind AND ${projectFilter}`,
 			{ kind: plan.kind, projectId: plan.projectId },
 		);
-		return rows.length > 0;
+		if (rows.length === 0) return null;
+		return {
+			id: rows[0].id,
+			defaultAction: rows[0].defaultAction ?? 'allow',
+		};
+	}
+
+	/**
+	 * Carries forward any legacy rules (especially deny rules) that are not already
+	 * present on an existing scope, so pre-existing scopes do not silently lose legacy
+	 * restrictions.
+	 */
+	private async mergeMissingRulesIntoScope(
+		ctx: MigrationContext,
+		existingScope: { id: string; defaultAction: Action },
+		plan: ScopePlan,
+	): Promise<number> {
+		if (plan.defaultAction === 'deny' && existingScope.defaultAction !== 'deny') {
+			ctx.logger.warn(
+				`[${ctx.migrationName}] Existing ${plan.kind} scope of ${plan.projectId ?? 'the instance'} has defaultAction="${existingScope.defaultAction}" ` +
+					'while legacy governance defaulted to "block"; review the scope default action.',
+			);
+		}
+
+		if (plan.rules.length === 0) return 0;
+
+		const { escape, runQuery, parseJson } = ctx;
+		const column = escape.columnName;
+		const existingAttachments = await runQuery<
+			Array<{ rules: unknown; priority: number | string }>
+		>(
+			`SELECT p.${column('rules')} AS rules, a.${column('priority')} AS priority
+			FROM ${escape.tableName(ATTACHMENT_TABLE)} a
+			JOIN ${escape.tableName(POLICY_TABLE)} p ON p.${column('id')} = a.${column('policyId')}
+			WHERE a.${column('scopeId')} = :scopeId`,
+			{ scopeId: existingScope.id },
+		);
+
+		const existingKeys = new Set<string>();
+		let maxPriority = -1;
+		for (const row of existingAttachments) {
+			const priority = Number(row.priority ?? 0);
+			if (priority > maxPriority) maxPriority = priority;
+			const parsedRules = parseJson<
+				Array<{ action?: string; selector?: { kind?: string; value?: string } }>
+			>(row.rules);
+			if (!Array.isArray(parsedRules)) continue;
+			for (const rule of parsedRules) {
+				if (rule?.action && rule.selector?.kind && rule.selector.value) {
+					existingKeys.add(`${rule.action}:${rule.selector.kind}:${rule.selector.value}`);
+				}
+			}
+		}
+
+		const missingRules = plan.rules.filter(
+			(rule) => !existingKeys.has(`${rule.action}:${rule.selector.kind}:${rule.selector.value}`),
+		);
+		if (missingRules.length === 0) return 0;
+
+		const policyId = generateNanoId();
+		await runQuery(
+			`INSERT INTO ${escape.tableName(POLICY_TABLE)} (${column('id')}, ${column('kind')}, ${column('rules')}, ${column('updatedBy')})
+			VALUES (:id, :kind, :rules, :updatedBy)`,
+			{
+				id: policyId,
+				kind: plan.kind,
+				rules: JSON.stringify(missingRules),
+				updatedBy: UPDATED_BY,
+			},
+		);
+
+		await runQuery(
+			`INSERT INTO ${escape.tableName(ATTACHMENT_TABLE)} (${column('scopeId')}, ${column('policyId')}, ${column('priority')})
+			VALUES (:scopeId, :policyId, :priority)`,
+			{ scopeId: existingScope.id, policyId, priority: maxPriority + 1 },
+		);
+
+		return missingRules.length;
 	}
 
 	/** Document, scope and attachment together, in foreign key order. */
@@ -520,30 +626,6 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 					`[${migrationName}] Skipping ${count} personal-project policy assignment(s): personal projects follow the instance policy`,
 				);
 			}
-		}
-	}
-
-	private async deleteLegacySettings({ escape, runQuery }: MigrationContext) {
-		await runQuery(
-			`DELETE FROM ${escape.tableName('settings')} WHERE ${escape.columnName('key')} IN (:...keys)`,
-			{ keys: LEGACY_SETTING_KEYS },
-		);
-	}
-
-	private async dropLegacySchema(
-		{ schemaBuilder: { dropTable, dropColumns } }: MigrationContext,
-		schema: LegacySchema,
-	) {
-		// Children first, so each drop runs after the tables that reference it are gone.
-		await dropTable(LEGACY_ACCESS_REQUEST_TABLE);
-		await dropTable(LEGACY_PROJECT_ASSIGNMENT_TABLE);
-		await dropTable(LEGACY_CATEGORY_ASSIGNMENT_TABLE);
-		await dropTable(LEGACY_POLICY_TABLE);
-		await dropTable(LEGACY_CATEGORY_TABLE);
-
-		if (schema.projectColumn) {
-			// Recreates `project` on SQLite; the `sqlite/` variant turns foreign keys off for it.
-			await dropColumns('project', [LEGACY_PROJECT_COLUMN], { recreatesOnSqlite: true });
 		}
 	}
 }

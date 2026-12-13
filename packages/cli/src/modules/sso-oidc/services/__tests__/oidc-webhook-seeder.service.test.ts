@@ -122,6 +122,7 @@ describe('OidcWebhookSeederService', () => {
 		oidcService.assertClaimsAllowedToSignIn.mockResolvedValue(undefined);
 		oidcService.isEmailVerifiedForLinking.mockReturnValue(true);
 		oidcService.isLoginEnabled.mockReturnValue(true);
+		oidcService.checkGraphSeedCompatibility.mockResolvedValue({ compatible: true });
 
 		linkedTo(person('existing-user-id'));
 		credentialsRepository.findResolvableByIds.mockResolvedValue([
@@ -522,6 +523,46 @@ describe('OidcWebhookSeederService', () => {
 			});
 			expect(credentialsRepository.findResolvableByIds).toHaveBeenCalledWith([CREDENTIAL_ID]);
 			expectNoSeed();
+		});
+
+		it('skips incompatible or mismatched-client credentials before exchanging tokens', async () => {
+			oidcService.checkGraphSeedCompatibility.mockResolvedValueOnce({
+				compatible: false,
+				reason: 'client_id_mismatch',
+			});
+
+			const result = await service.tryLazySeed(buildRequest());
+
+			expect(result).toEqual({ seeded: false, reason: 'lazy_seed_obo_failed' });
+			expect(graphTokenExchanger.exchange).not.toHaveBeenCalled();
+			expect(oauthService.saveDynamicCredential).not.toHaveBeenCalled();
+		});
+
+		it('isolates singleflight and negative cache per resolverId for shared credentials', async () => {
+			oidcService.getOptedInResolverIds.mockResolvedValue(new Set(['resolver-a', 'resolver-b']));
+
+			const [resA, resB] = await Promise.all([
+				service.tryLazySeed({ ...buildRequest(), resolverId: 'resolver-a' }),
+				service.tryLazySeed({ ...buildRequest(), resolverId: 'resolver-b' }),
+			]);
+
+			expect(resA).toEqual({ seeded: true });
+			expect(resB).toEqual({ seeded: true });
+			expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(2);
+			expect(oauthService.saveDynamicCredential).toHaveBeenCalledWith(
+				expect.anything(),
+				expect.anything(),
+				expect.any(String),
+				'resolver-a',
+				expect.anything(),
+			);
+			expect(oauthService.saveDynamicCredential).toHaveBeenCalledWith(
+				expect.anything(),
+				expect.anything(),
+				expect.any(String),
+				'resolver-b',
+				expect.anything(),
+			);
 		});
 
 		it('reports a failure when the exchange returns no tokens', async () => {

@@ -120,6 +120,11 @@ export class CredentialsHelper extends ICredentialsHelper {
 	 */
 	private readonly storedDataByDecrypted = new WeakMap<ICredentialDataDecryptedObject, string>();
 
+	private readonly fallbackCredentialIdByDecrypted = new WeakMap<
+		ICredentialDataDecryptedObject,
+		string
+	>();
+
 	constructor(
 		private readonly credentialTypes: CredentialTypes,
 		private readonly credentialsOverwrites: CredentialsOverwrites,
@@ -661,6 +666,7 @@ export class CredentialsHelper extends ICredentialsHelper {
 			this.assertTriggerSupportsEndUserCredential(credentialsEntity, additionalData, executeData);
 		}
 
+		let fallbackCredentialId: string | undefined;
 		if (shouldAttemptDynamicResolution) {
 			// Resolve dynamic credentials if configured (EE feature)
 			const resolveResult = await this.dynamicCredentialsProxy.resolveIfNeeded(
@@ -677,6 +683,7 @@ export class CredentialsHelper extends ICredentialsHelper {
 				additionalData.executionId,
 			);
 			decryptedDataOriginal = resolveResult.data;
+			fallbackCredentialId = resolveResult.fallbackCredentialId;
 			if (resolveResult.isDynamic) {
 				additionalData.currentNodeUsedDynamicCredentials = true;
 				if (resolveResult.resolvedUserId) {
@@ -686,7 +693,7 @@ export class CredentialsHelper extends ICredentialsHelper {
 		}
 
 		if (raw === true) {
-			return this.trackStoredData(decryptedDataOriginal, credentialsEntity);
+			return this.trackStoredData(decryptedDataOriginal, credentialsEntity, fallbackCredentialId);
 		}
 
 		if (
@@ -711,13 +718,18 @@ export class CredentialsHelper extends ICredentialsHelper {
 			expressionResolveValues,
 			options?.managedVersion,
 		);
-		return this.trackStoredData(decryptedData, credentialsEntity);
+		return this.trackStoredData(decryptedData, credentialsEntity, fallbackCredentialId);
 	}
 
 	private trackStoredData<T extends ICredentialDataDecryptedObject>(
 		decryptedData: T,
 		credentialsEntity: CredentialsEntity,
+		fallbackCredentialId?: string,
 	): T {
+		if (fallbackCredentialId) {
+			this.fallbackCredentialIdByDecrypted.set(decryptedData, fallbackCredentialId);
+			return decryptedData;
+		}
 		if (credentialsEntity.data) {
 			this.storedDataByDecrypted.set(decryptedData, credentialsEntity.data);
 		}
@@ -957,6 +969,32 @@ export class CredentialsHelper extends ICredentialsHelper {
 		data: ICredentialDataDecryptedObject,
 		additionalData: IWorkflowExecuteAdditionalData,
 	): Promise<void> {
+		const fallbackCredentialId = this.fallbackCredentialIdByDecrypted.get(data);
+		if (fallbackCredentialId) {
+			// Renewed tokens from a shared fallback credential must never be stored
+			// under the caller's dynamic credential identity; persist them on the
+			// fallback credential row itself.
+			const fallbackCredentials = await this.getCredentials(
+				{ id: fallbackCredentialId, name: nodeCredentials.name },
+				type,
+			);
+			const oauthTokenData = await this.getTokenDataForFirstConnection(
+				type,
+				fallbackCredentials,
+				data.oauthTokenData,
+			);
+			await fallbackCredentials.updateData({ oauthTokenData });
+			const { data: newData } = fallbackCredentials.getDataToSave();
+			if (newData === undefined) {
+				throw new UnexpectedError('Credential data is missing after re-encryption');
+			}
+			await this.credentialsRepository.update(
+				{ id: fallbackCredentials.id, type },
+				{ data: newData, updatedAt: new Date() },
+			);
+			return;
+		}
+
 		const credentialsEntity = await this.getCredentialsEntity(nodeCredentials, type);
 
 		const resolverId =

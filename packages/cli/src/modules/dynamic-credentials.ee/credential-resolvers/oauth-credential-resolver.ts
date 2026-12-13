@@ -27,7 +27,10 @@ import {
 	OAuth2UserInfoOptionsSchema,
 } from './identifiers/oauth2-userinfo-identifier';
 import { DynamicCredentialEntryStorage } from './storage/dynamic-credential-entry-storage';
-import { CredentialResolverFallbackAvailableError } from '../errors/credential-resolver-fallback-available.error';
+import {
+	CredentialResolverFallbackAvailableError,
+	markFallbackCredentialData,
+} from '../errors/credential-resolver-fallback-available.error';
 
 const OAuthCredentialResolverOptionsSchema = z.discriminatedUnion('validation', [
 	OAuth2IntrospectionOptionsSchema,
@@ -284,7 +287,7 @@ export class OAuthCredentialResolver implements ICredentialResolver {
 			hasSubject: cause.subject !== undefined,
 		});
 
-		return secret;
+		return markFallbackCredentialData(secret, fallbackCredentialId);
 	}
 
 	/** Whether the project that owns `credentialId` has access to `fallbackCredentialId`. */

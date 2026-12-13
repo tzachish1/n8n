@@ -181,7 +181,7 @@ export class OidcWebhookSeederService implements ILazySeedProvider {
 			return skip('lazy_seed_resolver_not_opted_in', subject);
 		}
 
-		const cacheKey = `${subject}::${credentialId}`;
+		const cacheKey = `${subject}::${credentialId}::${resolverId}`;
 		const cachedUntil = this.negativeCache.get(cacheKey);
 		if (cachedUntil !== undefined) {
 			if (cachedUntil > Date.now()) return skip('lazy_seed_negative_cache_hit', subject);
@@ -260,6 +260,20 @@ export class OidcWebhookSeederService implements ILazySeedProvider {
 		}
 
 		const { clientId, clientSecret } = this.oidcService.getLazySeedRuntimeConfig();
+		const compatibility = await this.oidcService.checkGraphSeedCompatibility(credential, clientId);
+		if (!compatibility.compatible) {
+			this.logger.warn('OIDC Graph lazy-seed: skipping incompatible credential', {
+				credentialId,
+				credentialType: credential.type,
+				resolverId,
+				subject,
+				reason: compatibility.reason,
+			});
+			return fail(
+				`Credential ${credentialId} is not compatible with OIDC Graph seeding (${compatibility.reason})`,
+			);
+		}
+
 		let graphTokens: GraphTokenExchangeResponse | null;
 		try {
 			graphTokens = await this.graphTokenExchanger.exchange({

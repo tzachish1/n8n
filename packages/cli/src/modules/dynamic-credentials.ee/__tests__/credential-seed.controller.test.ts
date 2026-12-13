@@ -12,6 +12,7 @@ import { BadRequestError, NotFoundError } from '@n8n/errors';
 import type { Request, Response } from 'express';
 import { mock } from 'vitest-mock-extended';
 
+import { CredentialTypes } from '@/credential-types';
 import { DynamicCredentialsProxy } from '@/credentials/dynamic-credentials-proxy';
 import { EnterpriseCredentialsService } from '@/credentials/credentials.service.ee';
 import { CredentialSeedController } from '@/modules/dynamic-credentials.ee/credential-seed.controller';
@@ -34,6 +35,7 @@ describe('CredentialSeedController', () => {
 	const credentialsFinderService = mockInstance(CredentialsFinderService);
 	const workflowRepository = mockInstance(WorkflowRepository);
 	const dynamicCredentialsProxy = mockInstance(DynamicCredentialsProxy);
+	const credentialTypes = mockInstance(CredentialTypes);
 
 	const controller = Container.get(CredentialSeedController);
 
@@ -80,9 +82,38 @@ describe('CredentialSeedController', () => {
 		vi.setSystemTime(new Date(fixedTimestamp));
 		vi.clearAllMocks();
 		dynamicCredentialsProxy.getSystemResolverId.mockReturnValue(null);
+		credentialTypes.getParentTypes.mockImplementation((type: string) => {
+			if (type === 'microsoftOutlookOAuth2Api' || type === 'hubspotDeveloperApi') {
+				return ['oAuth2Api'];
+			}
+			if (type === 'twitterOAuth1Api') {
+				return ['oAuth1Api'];
+			}
+			return [];
+		});
 	});
 
 	describe('happy paths', () => {
+		it('seeds derived OAuth2 credential types whose name does not contain oauth2', async () => {
+			const derivedCredential = mock<CredentialsEntity>({
+				id: 'cred-hubspot',
+				name: 'HubSpot Developer',
+				type: 'hubspotDeveloperApi',
+				isResolvable: true,
+				resolverId: 'resolver-123',
+			});
+			enterpriseCredentialsService.getOne.mockResolvedValue(derivedCredential);
+			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);
+
+			const result = await controller.seedCredential(
+				buildReq(validBody, 'cred-hubspot'),
+				buildRes(),
+			);
+
+			expect(result).toEqual({ ok: true });
+			expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(1);
+		});
+
 		it('seeds with a single Graph-audience token (no identityToken)', async () => {
 			enterpriseCredentialsService.getOne.mockResolvedValue(oauth2Credential);
 			resolverRepository.findOneBy.mockResolvedValue(mockResolverEntity);

@@ -50,10 +50,12 @@ const folderKey = (path: string) => (path.length > 1 ? path.replace(/\/+$/, '') 
 
 /**
  * Whether an error must fail the whole pull, so that the last complete snapshot stays.
- * A broken connection or a gateway error can hide items that still exist.
+ * A broken connection, authentication failure, or gateway error can hide items that still exist.
  */
-const isRefreshFailure = (error: unknown) =>
-	isTransportFailure(error) || (httpStatusFromError(error) ?? 0) >= 500;
+const isRefreshFailure = (error: unknown) => {
+	const status = httpStatusFromError(error);
+	return isTransportFailure(error) || status === 401 || (status ?? 0) >= 500;
+};
 
 export class AkeylessProvider extends SecretsProvider {
 	properties: INodeProperties[] = [
@@ -354,7 +356,7 @@ export class AkeylessProvider extends SecretsProvider {
 		const staticItems = normalizedItems.filter(
 			(i) => i.item_type === 'static-secret' || i.item_type === 'classic-key',
 		);
-		const rotatedItems = normalizedItems.filter((i) => i.item_type === 'key');
+		const rotatedItems = normalizedItems.filter((i) => i.item_type === 'rotated-secret');
 
 		const secrets: Record<string, string | IDataObject> = {};
 
@@ -441,8 +443,11 @@ export class AkeylessProvider extends SecretsProvider {
 					}
 					seenPageTokens.add(paginationToken);
 				} catch (e) {
-					if (isRefreshFailure(e)) throw e;
-					this.logger.error('Failed to list items from Akeyless', {
+					// Fail the whole refresh on transport/auth/5xx errors or when the root path
+					// itself cannot be listed, so `cachedSecrets` is never wiped by a bad pull.
+					// Non-root subfolder 403/404 errors are logged and skipped as inaccessible subtrees.
+					if (isRefreshFailure(e) || depth === 0) throw e;
+					this.logger.warn('Failed to list subfolder from Akeyless; skipping subtree', {
 						error: e instanceof Error ? e.message : String(e),
 						path: currentPath,
 					});
@@ -479,11 +484,10 @@ export class AkeylessProvider extends SecretsProvider {
 			this.logger.debug(`Akeyless provider fetched ${Object.keys(result).length} static secrets`);
 			return result;
 		} catch (e) {
-			if (isRefreshFailure(e)) throw e;
 			this.logger.error('Failed to fetch static secrets from Akeyless', {
 				error: e instanceof Error ? e.message : String(e),
 			});
-			return {};
+			throw e;
 		}
 	}
 
@@ -493,15 +497,18 @@ export class AkeylessProvider extends SecretsProvider {
 		const results = await Promise.allSettled(
 			names.map(async (name): Promise<[string, IDataObject] | null> => {
 				try {
-					const resp = await this.post<{ value?: unknown }>('rotated-secret-get-value', {
+					const resp = await this.post<Record<string, unknown>>('get-rotated-secret-value', {
 						token: this.#currentToken,
-						name,
+						names: name,
 					});
 
 					const key = this.stripBasePath(name);
 					const data = resp;
 
 					if (typeof data === 'object' && data !== null) {
+						if (name in data && typeof data[name] === 'object' && data[name] !== null) {
+							return [key, data[name] as IDataObject];
+						}
 						if ('value' in data && typeof data.value === 'object' && data.value !== null) {
 							return [key, data.value as IDataObject];
 						}

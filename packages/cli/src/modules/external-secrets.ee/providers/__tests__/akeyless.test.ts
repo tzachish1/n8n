@@ -12,7 +12,7 @@ const AKEYLESS_URL = `${AKEYLESS_BASE_URL}/api/v2`;
 const AUTH_PATH = '/api/v2/auth';
 const LIST_ITEMS_PATH = '/api/v2/list-items';
 const GET_SECRET_VALUE_PATH = '/api/v2/get-secret-value';
-const ROTATED_SECRET_GET_VALUE_PATH = '/api/v2/rotated-secret-get-value';
+const ROTATED_SECRET_GET_VALUE_PATH = '/api/v2/get-rotated-secret-value';
 
 const akeylessSettingsToken = {
 	connected: true,
@@ -272,14 +272,17 @@ describe('AkeylessProvider', () => {
 			await provider.disconnect();
 		});
 
-		it('should fetch and cache rotated secrets', async () => {
-			const { provider } = await initProvider([
+		it('should fetch and cache rotated secrets while skipping ordinary KEY items', async () => {
+			const { provider, httpRequest } = await initProvider([
 				emptyListRoute(),
 				{
 					method: 'POST',
 					pathname: LIST_ITEMS_PATH,
 					body: {
-						items: [{ item_name: '/db-creds', item_type: 'key' }],
+						items: [
+							{ item_name: '/db-creds', item_type: 'ROTATED_SECRET' },
+							{ item_name: '/encryption-key', item_type: 'KEY' },
+						],
 						next_page: '',
 					},
 				},
@@ -295,7 +298,14 @@ describe('AkeylessProvider', () => {
 			await provider.connect();
 			await provider.update();
 
+			const rotatedCalls = httpRequest.mock.calls.filter(([options]) =>
+				options.url.endsWith(ROTATED_SECRET_GET_VALUE_PATH),
+			);
+			expect(rotatedCalls).toHaveLength(1);
+			expect(rotatedCalls[0][0].body).toEqual(expect.objectContaining({ names: '/db-creds' }));
+
 			expect(provider.hasSecret('db-creds')).toBe(true);
+			expect(provider.hasSecret('encryption-key')).toBe(false);
 			expect(provider.getSecret('db-creds')).toEqual({
 				username: 'admin',
 				password: 'rotated-pass-123',
@@ -311,7 +321,7 @@ describe('AkeylessProvider', () => {
 					body: {
 						items: [
 							{ item_name: '/static-secret', item_type: 'static-secret' },
-							{ item_name: '/rotated-creds', item_type: 'key' },
+							{ item_name: '/rotated-creds', item_type: 'ROTATED_SECRET' },
 						],
 						next_page: '',
 					},
@@ -335,6 +345,46 @@ describe('AkeylessProvider', () => {
 			expect(provider.hasSecret('rotated-creds')).toBe(true);
 			expect(provider.getSecret('static-secret')).toBe('my-value');
 			expect(provider.getSecret('rotated-creds')).toEqual({ user: 'svc', pass: 'p@ss' });
+		});
+
+		it('preserves cachedSecrets when refresh fails with 401 and clears it on a genuine empty listing', async () => {
+			const { provider } = await initProvider([
+				emptyListRoute(),
+				{
+					method: 'POST',
+					pathname: LIST_ITEMS_PATH,
+					body: {
+						items: [{ item_name: '/existing', item_type: 'STATIC_SECRET' }],
+						next_page: '',
+					},
+				},
+				{
+					method: 'POST',
+					pathname: GET_SECRET_VALUE_PATH,
+					body: { '/existing': 'keep-me' },
+				},
+				{
+					method: 'POST',
+					pathname: LIST_ITEMS_PATH,
+					status: 401,
+					body: { error: 'token expired' },
+				},
+				{
+					method: 'POST',
+					pathname: LIST_ITEMS_PATH,
+					body: { items: [], next_page: '' },
+				},
+			]);
+
+			await provider.connect();
+			await provider.update();
+			expect(provider.getSecret('existing')).toBe('keep-me');
+
+			await expect(provider.update()).rejects.toThrow();
+			expect(provider.getSecret('existing')).toBe('keep-me');
+
+			await provider.update();
+			expect(provider.hasSecret('existing')).toBe(false);
 		});
 
 		it('should handle pagination', async () => {
@@ -489,8 +539,8 @@ describe('AkeylessProvider', () => {
 					pathname: LIST_ITEMS_PATH,
 					body: {
 						items: [
-							{ item_name: '/good-rotated', item_type: 'key' },
-							{ item_name: '/bad-rotated', item_type: 'key' },
+							{ item_name: '/good-rotated', item_type: 'ROTATED_SECRET' },
+							{ item_name: '/bad-rotated', item_type: 'ROTATED_SECRET' },
 						],
 						next_page: '',
 					},
@@ -585,7 +635,7 @@ describe('AkeylessProvider', () => {
 			listRoute({
 				items: [
 					{ item_name: '/db-password', item_type: 'static-secret' },
-					{ item_name: '/rotated', item_type: 'key' },
+					{ item_name: '/rotated', item_type: 'ROTATED_SECRET' },
 				],
 			}),
 			{ method: 'POST', pathname: GET_SECRET_VALUE_PATH, body: { '/db-password': 'hunter2' } },
@@ -607,7 +657,7 @@ describe('AkeylessProvider', () => {
 					listRoute({
 						items: [
 							{ item_name: '/db-password', item_type: 'static-secret' },
-							{ item_name: '/rotated', item_type: 'key' },
+							{ item_name: '/rotated', item_type: 'ROTATED_SECRET' },
 						],
 					}),
 					{ method: 'POST', pathname: GET_SECRET_VALUE_PATH, body: { '/db-password': 'new' } },
@@ -825,7 +875,7 @@ describe('AkeylessProvider', () => {
 			]);
 
 			await provider.connect();
-			await provider.update();
+			await expect(provider.update()).rejects.toMatchObject({ response: { status: 401 } });
 
 			expect(provider.getSecretNames()).toHaveLength(0);
 

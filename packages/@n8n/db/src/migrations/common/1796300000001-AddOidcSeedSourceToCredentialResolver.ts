@@ -15,7 +15,7 @@ const columnName = 'oidcSeedSource';
  * Idempotent because earlier fork builds added the same column under other migration
  * names; on those databases `up()` records a no-op instead of failing on the DDL.
  */
-export class AddOidcSeedSourceToCredentialResolver1785500832627 implements ReversibleMigration {
+export class AddOidcSeedSourceToCredentialResolver1796300000001 implements ReversibleMigration {
 	async up({ escape, queryRunner, runQuery, tablePrefix }: MigrationContext) {
 		const table = await queryRunner.getTable(`${tablePrefix}${tableName}`);
 		assert(table, `${tableName} table not found`);

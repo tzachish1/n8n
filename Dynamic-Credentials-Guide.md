@@ -139,10 +139,12 @@ A **Credential Resolver** tells n8n how to validate incoming identity tokens and
 
 #### Via the API
 
+Resolver management endpoints are served under the configured editor REST prefix (`/rest` by default) and require an authenticated n8n user session with the corresponding `credentialResolver:*` scope (not a Public API key):
+
 ```bash
-curl -X POST https://your-n8n.example.com/api/v1/credential-resolvers \
+curl -X POST https://your-n8n.example.com/rest/credential-resolvers \
   -H "Content-Type: application/json" \
-  -H "Authorization: Bearer <n8n-api-key>" \
+  -b "n8n-auth=<session-cookie>" \
   -d '{
     "name": "Atlassian OAuth2 Resolver",
     "type": "credential-resolver.oauth2-1.0",
@@ -209,16 +211,16 @@ Before a user can trigger workflows with dynamic credentials, they need to **aut
 Your application (or the user) calls the n8n authorize endpoint:
 
 ```bash
-curl -X POST https://your-n8n.example.com/api/v1/credentials/{credentialId}/authorize?resolverId={resolverId} \
+curl -X POST https://your-n8n.example.com/rest/credentials/{credentialId}/authorize?resolverId={resolverId} \
   -H "Authorization: Bearer <user-identity-token>" \
-  -H "x-authorization: <endpoint-auth-token>"
+  -H "X-Authorization: Bearer <endpoint-auth-token>"
 ```
 
 Where:
 - `{credentialId}` -- the ID of the dynamic credential
 - `{resolverId}` -- the ID of the credential resolver
-- `Authorization: Bearer <token>` -- the user's identity token (will be validated by the resolver)
-- `x-authorization` -- the static endpoint auth token (from `N8N_DYNAMIC_CREDENTIALS_ENDPOINT_AUTH_TOKEN`)
+- `Authorization: Bearer <user-identity-token>` -- the end user's identity token (validated by the resolver)
+- `X-Authorization: Bearer <endpoint-auth-token>` -- the static endpoint auth token (from `N8N_DYNAMIC_CREDENTIALS_ENDPOINT_AUTH_TOKEN`, prefixed with `Bearer `)
 
 **Response:** An OAuth authorization URL. Redirect the user to this URL.
 
@@ -249,9 +251,9 @@ The workflow executes, and the Jira node creates the issue **as that specific us
 To revoke a user's stored credentials:
 
 ```bash
-curl -X DELETE https://your-n8n.example.com/api/v1/credentials/{credentialId}/revoke?resolverId={resolverId} \
+curl -X DELETE https://your-n8n.example.com/rest/credentials/{credentialId}/revoke?resolverId={resolverId} \
   -H "Authorization: Bearer <user-identity-token>" \
-  -H "x-authorization: <endpoint-auth-token>"
+  -H "X-Authorization: Bearer <endpoint-auth-token>"
 ```
 
 This removes the user's per-subject credential data from the database.
@@ -404,21 +406,21 @@ The Jira node creates the issue as the authenticated user.
 
 | Method | Endpoint | Scope | Description |
 |--------|----------|-------|-------------|
-| `GET` | `/api/v1/credential-resolvers` | `credentialResolver:list` | List all resolvers |
-| `GET` | `/api/v1/credential-resolvers/types` | `credentialResolver:list` | List available resolver types |
-| `POST` | `/api/v1/credential-resolvers` | `credentialResolver:create` | Create a new resolver |
-| `GET` | `/api/v1/credential-resolvers/:id` | `credentialResolver:read` | Get a specific resolver |
-| `PATCH` | `/api/v1/credential-resolvers/:id` | `credentialResolver:update` | Update a resolver |
-| `DELETE` | `/api/v1/credential-resolvers/:id` | `credentialResolver:delete` | Delete a resolver |
+| `GET` | `/rest/credential-resolvers` | `credentialResolver:list` | List all resolvers |
+| `GET` | `/rest/credential-resolvers/types` | `credentialResolver:list` | List available resolver types |
+| `POST` | `/rest/credential-resolvers` | `credentialResolver:create` | Create a new resolver |
+| `GET` | `/rest/credential-resolvers/:id` | `credentialResolver:read` | Get a specific resolver |
+| `PATCH` | `/rest/credential-resolvers/:id` | `credentialResolver:update` | Update a resolver |
+| `DELETE` | `/rest/credential-resolvers/:id` | `credentialResolver:delete` | Delete a resolver |
 
 ### Dynamic Credential Endpoints (External)
 
-These endpoints are authenticated via the `x-authorization` header (using the `N8N_DYNAMIC_CREDENTIALS_ENDPOINT_AUTH_TOKEN`), or via standard n8n user authentication.
+These endpoints are served under the configured REST prefix (`/rest` by default) and are authenticated via `X-Authorization: Bearer <N8N_DYNAMIC_CREDENTIALS_ENDPOINT_AUTH_TOKEN>` (distinct from the end user's `Authorization: Bearer <user-identity-token>` header), or via standard n8n user session authentication.
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| `POST` | `/api/v1/credentials/:id/authorize?resolverId=<id>` | Initiates OAuth flow for a user. Send user's Bearer token in `Authorization` header. Returns an OAuth authorization URL. |
-| `DELETE` | `/api/v1/credentials/:id/revoke?resolverId=<id>` | Revokes a user's stored credentials. Send user's Bearer token in `Authorization` header. |
+| `POST` | `/rest/credentials/:id/authorize?resolverId=<id>` | Initiates OAuth flow for a user. Send user's Bearer token in `Authorization` header and endpoint token in `X-Authorization: Bearer <token>`. Returns an OAuth authorization URL. |
+| `DELETE` | `/rest/credentials/:id/revoke?resolverId=<id>` | Revokes a user's stored credentials. Send user's Bearer token in `Authorization` header and endpoint token in `X-Authorization: Bearer <token>`. |
 
 ### Create Resolver Request Body
 

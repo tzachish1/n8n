@@ -85,10 +85,10 @@ class ProvisioningConfig {
 
 	/**
 	 * Name of the SSO claim that contains the user's instance role (for provisioning).
-	 * Defaults to 'roles' to match Azure AD App Roles, Okta, and Auth0 out of the box.
+	 * Defaults to `n8n_instance_role`. Set to `roles` when using Azure Entra App Roles.
 	 */
 	@Env('N8N_SSO_SCOPES_INSTANCE_ROLE_CLAIM_NAME')
-	scopesInstanceRoleClaimName: string = 'roles';
+	scopesInstanceRoleClaimName: string = 'n8n_instance_role';
 
 	/** Name of the SSO claim that contains project–role mappings (for provisioning). */
 	@Env('N8N_SSO_SCOPES_PROJECTS_ROLES_CLAIM_NAME')

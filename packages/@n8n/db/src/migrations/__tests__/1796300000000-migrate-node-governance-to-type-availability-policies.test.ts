@@ -17,7 +17,13 @@ type Fixture = {
 	assignments?: Array<{ policyId: string; projectId: string }>;
 	categoryMembers?: Array<{ slug: string; nodeType: string }>;
 	projectDefaults?: Array<{ id: string; behavior: string }>;
-	existingScopes?: Array<{ kind: string; projectId: string | null }>;
+	existingScopes?: Array<{
+		id?: string;
+		kind: string;
+		projectId: string | null;
+		defaultAction?: string;
+		rules?: Array<{ action: string; selector: { kind: string; value: string } }>;
+	}>;
 };
 
 const ALL_LEGACY_TABLES = [
@@ -61,10 +67,19 @@ function setup(fixture: Fixture = {}) {
 			return fixture.categoryMembers ?? [];
 		if (sql.includes('governanceDefaultBehavior')) return fixture.projectDefaults ?? [];
 		if (sql.includes(`FROM ${table('type_availability_policy_scope')}`)) {
-			const exists = (fixture.existingScopes ?? []).some(
+			const match = (fixture.existingScopes ?? []).find(
 				(scope) => scope.kind === params.kind && scope.projectId === (params.projectId ?? null),
 			);
-			return exists ? [{ id: 'existing' }] : [];
+			return match
+				? [{ id: match.id ?? 'existing', defaultAction: match.defaultAction ?? 'allow' }]
+				: [];
+		}
+		if (sql.includes(`FROM ${table('type_availability_policy_attachment')}`)) {
+			const match = (fixture.existingScopes ?? []).find(
+				(scope) => (scope.id ?? 'existing') === params.scopeId,
+			);
+			if (!match?.rules?.length) return [];
+			return [{ rules: JSON.stringify(match.rules), priority: 0 }];
 		}
 
 		throw new Error(`Unexpected query: ${sql}`);
@@ -180,12 +195,9 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000', () => {
 
 			expect(written('type_availability_policy_scope')).toEqual([]);
 			expect(written('type_availability_policy')).toEqual([]);
-			// `dropTable` skips missing tables, so the drops are unconditional.
-			expect(dropped).toHaveLength(ALL_LEGACY_TABLES.length);
+			expect(dropped).toEqual([]);
 			expect(droppedColumns).toEqual([]);
-			// Only the setting cleanup touches the database.
-			expect(runQuery).toHaveBeenCalledTimes(1);
-			expect(runQuery.mock.calls[0][0]).toContain('DELETE FROM "settings"');
+			expect(runQuery).not.toHaveBeenCalled();
 		});
 
 		it('writes no scope when the configuration is the allow-all default', async () => {
@@ -439,10 +451,16 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000', () => {
 	});
 
 	describe('idempotency', () => {
-		it('keeps a scope that already exists', async () => {
+		it('keeps a scope that already enforces the legacy rules without duplicating them', async () => {
 			const { run, scopes, written } = setup({
 				policies: [policy('p1', 'block', 'global', 'node', 'n8n-nodes-base.slack')],
-				existingScopes: [{ kind: 'node-types', projectId: null }],
+				existingScopes: [
+					{
+						kind: 'node-types',
+						projectId: null,
+						rules: [{ action: 'deny', selector: { kind: 'name', value: 'n8n-nodes-base.slack' } }],
+					},
+				],
 			});
 
 			await run();
@@ -451,13 +469,46 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000', () => {
 			expect(written('type_availability_policy')).toEqual([]);
 		});
 
+		it('attaches missing legacy deny rules to an existing scope that lacks them', async () => {
+			const { run, scopes, policyDocuments, written } = setup({
+				policies: [policy('p1', 'block', 'global', 'node', 'n8n-nodes-base.slack')],
+				existingScopes: [{ id: 'existing-scope', kind: 'node-types', projectId: null, rules: [] }],
+			});
+
+			await run();
+
+			expect(scopes()).toEqual([]);
+			expect(policyDocuments()).toEqual([
+				{
+					id: expect.any(String),
+					kind: 'node-types',
+					rules: [
+						{
+							id: expect.any(String),
+							action: 'deny',
+							selector: { kind: 'name', value: 'n8n-nodes-base.slack' },
+						},
+					],
+				},
+			]);
+			expect(written('type_availability_policy_attachment')).toEqual([
+				{ scopeId: 'existing-scope', policyId: expect.any(String), priority: 0 },
+			]);
+		});
+
 		it('writes the missing kind next to an existing one', async () => {
 			const { run, scopes } = setup({
 				policies: [
 					policy('p1', 'block', 'global', 'node', 'n8n-nodes-base.slack'),
 					policy('p2', 'block', 'global', 'node', 'n8n-creds-base.virusTotalApi'),
 				],
-				existingScopes: [{ kind: 'node-types', projectId: null }],
+				existingScopes: [
+					{
+						kind: 'node-types',
+						projectId: null,
+						rules: [{ action: 'deny', selector: { kind: 'name', value: 'n8n-nodes-base.slack' } }],
+					},
+				],
 			});
 
 			await run();
@@ -466,35 +517,17 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000', () => {
 		});
 	});
 
-	describe('cleanup', () => {
-		it('deletes the settings and drops the legacy schema, children first', async () => {
+	describe('rolling-upgrade safety', () => {
+		it('preserves legacy tables, project column, and settings during conversion', async () => {
 			const { run, dropped, droppedColumns, statements } = setup({
 				policies: [policy('p1', 'block', 'global', 'node', 'n8n-nodes-base.slack')],
 			});
 
 			await run();
 
-			expect(dropped).toEqual([
-				'node_access_request',
-				'policy_project_assignment',
-				'node_category_assignment',
-				'node_governance_policy',
-				'node_category',
-			]);
-			expect(droppedColumns).toEqual([
-				{ table: 'project', columns: ['governanceDefaultBehavior'] },
-			]);
-
-			const deleteSettings = statements.find((sql) => sql.startsWith('DELETE FROM "settings"'));
-			expect(deleteSettings).toContain('IN (:...keys)');
-		});
-
-		it('leaves the project column alone when it is already gone', async () => {
-			const { run, droppedColumns } = setup({ hasProjectColumn: false });
-
-			await run();
-
+			expect(dropped).toEqual([]);
 			expect(droppedColumns).toEqual([]);
+			expect(statements.find((sql) => sql.startsWith('DELETE FROM "settings"'))).toBeUndefined();
 		});
 	});
 
@@ -520,13 +553,7 @@ describe('MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000', () => {
 				'node-types@instance': ['deny', 'deny:name:n8n-nodes-base.slack'],
 			});
 			expect(hasTableCalls).toEqual(ALL_LEGACY_TABLES.map((name) => `${prefix}${name}`));
-			expect(dropped).toEqual([
-				'node_access_request',
-				'policy_project_assignment',
-				'node_category_assignment',
-				'node_governance_policy',
-				'node_category',
-			]);
+			expect(dropped).toEqual([]);
 
 			for (const sql of statements) {
 				expect(sql).not.toMatch(/\$\d/);

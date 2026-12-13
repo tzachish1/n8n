@@ -9,6 +9,7 @@ import { Request, Response } from 'express';
 import type { ICredentialDataDecryptedObject } from 'n8n-workflow';
 import { z } from 'zod';
 
+import { CredentialTypes } from '@/credential-types';
 import { DynamicCredentialsProxy } from '@/credentials/dynamic-credentials-proxy';
 import { EnterpriseCredentialsService } from '@/credentials/credentials.service.ee';
 import { OauthService } from '@/oauth/oauth.service';
@@ -54,6 +55,7 @@ export class CredentialSeedController {
 		private readonly credentialsFinderService: CredentialsFinderService,
 		private readonly workflowRepository: WorkflowRepository,
 		private readonly dynamicCredentialsProxy: DynamicCredentialsProxy,
+		private readonly credentialTypes: CredentialTypes,
 	) {}
 
 	@Options('/:id/seed', { skipAuth: true })
@@ -145,10 +147,16 @@ export class CredentialSeedController {
 				])
 			: await this.enterpriseCredentialsService.getOne(credentialId);
 
+		const parentTypes = credential
+			? (this.credentialTypes.getParentTypes(credential.type) ?? [])
+			: [];
+		const isOAuth2Type =
+			credential !== null && (credential.type === 'oAuth2Api' || parentTypes.includes('oAuth2Api'));
+
 		const seedable =
 			credential !== null &&
 			credential.isResolvable &&
-			credential.type.toLowerCase().includes('oauth2') &&
+			isOAuth2Type &&
 			(await this.isBoundToResolver(credential, resolverId));
 
 		if (!credential || !seedable) {

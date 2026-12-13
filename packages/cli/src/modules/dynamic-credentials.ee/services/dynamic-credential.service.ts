@@ -36,7 +36,10 @@ import { SYSTEM_RESOLVER_ID, SYSTEM_RESOLVER_TYPE } from '../constants';
 import { DynamicCredentialResolverRepository } from '../database/repositories/credential-resolver.repository';
 import { DynamicCredentialsConfig } from '../dynamic-credentials.config';
 import { CredentialResolutionError } from '../errors/credential-resolution.error';
-import { CredentialResolverFallbackAvailableError } from '../errors/credential-resolver-fallback-available.error';
+import {
+	CredentialResolverFallbackAvailableError,
+	getFallbackCredentialId,
+} from '../errors/credential-resolver-fallback-available.error';
 import { CredentialResolverNotConfiguredError } from '../errors/credential-resolver-not-configured.error';
 import { CredentialResolverNotFoundError } from '../errors/credential-resolver-not-found.error';
 import { MissingExecutionContextError } from '../errors/missing-execution-context.error';
@@ -221,10 +224,16 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 				identityFingerprint: fingerprintIdentity(credentialContext.identity),
 			});
 
-			// Remove shared fields from dynamic data to avoid conflicts
-			for (const field of sharedFields) {
-				if (field in dynamicData) {
-					delete dynamicData[field];
+			const fallbackCredentialId = getFallbackCredentialId(dynamicData);
+
+			// Remove shared fields from per-user dynamic data to avoid conflicts with
+			// static app config. Keep them for fallback credentials so token refresh
+			// uses the fallback credential's own client configuration.
+			if (!fallbackCredentialId) {
+				for (const field of sharedFields) {
+					if (field in dynamicData) {
+						delete dynamicData[field];
+					}
 				}
 			}
 
@@ -247,7 +256,12 @@ export class DynamicCredentialService implements ICredentialResolutionProvider {
 			}
 
 			// Adds and override static data with dynamically resolved data
-			return { data: { ...staticData, ...dynamicData }, isDynamic: true, resolvedUserId };
+			return {
+				data: { ...staticData, ...dynamicData },
+				isDynamic: true,
+				resolvedUserId,
+				...(fallbackCredentialId ? { fallbackCredentialId } : {}),
+			};
 		} catch (error) {
 			return this.handleResolutionError(
 				credentialsResolveMetadata,

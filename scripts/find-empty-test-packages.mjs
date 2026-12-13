@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const repoRoot = new URL('..', import.meta.url).pathname;
+const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 
 function* walk(dir, depth = 0) {
 	if (depth > 12) return;
@@ -40,7 +41,18 @@ function hasTestFiles(pkgDir) {
 
 function findPackageJsons() {
 	const out = [];
-	const roots = [join(repoRoot, 'packages'), join(repoRoot, 'cypress')];
+	const packagesRoot = join(repoRoot, 'packages');
+	try {
+		if (!statSync(packagesRoot).isDirectory()) {
+			throw new Error(`Expected directory at ${packagesRoot}`);
+		}
+	} catch (error) {
+		throw new Error(
+			`Required packages directory not found at ${packagesRoot}: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+
+	const roots = [packagesRoot, join(repoRoot, 'cypress')];
 	for (const r of roots) {
 		try {
 			statSync(r);
@@ -48,7 +60,12 @@ function findPackageJsons() {
 			continue;
 		}
 		for (const file of walk(r)) {
-			if (file.endsWith('/package.json') && !file.includes('/template/')) out.push(file);
+			if (
+				basename(file) === 'package.json' &&
+				!file.split(sep).includes('template')
+			) {
+				out.push(file);
+			}
 		}
 	}
 	return out;
@@ -67,12 +84,12 @@ for (const pj of findPackageJsons()) {
 	if (typeof t !== 'string') continue;
 	if (!/(^|[\s&;])jest($|[\s&;-])/.test(t)) continue;
 	if (/--passWithNoTests/.test(t)) continue;
-	const dir = pj.replace(/\/package\.json$/, '');
+	const dir = dirname(pj);
 	const sample = hasTestFiles(dir);
 	if (!sample) {
-		empty.push({ name: json.name, dir: dir.replace(repoRoot, ''), test: t });
+		empty.push({ name: json.name, dir: relative(repoRoot, dir), test: t });
 	} else {
-		populated.push({ name: json.name, sample: sample.replace(repoRoot, '') });
+		populated.push({ name: json.name, sample: relative(repoRoot, sample) });
 	}
 }
 

@@ -664,7 +664,11 @@ describe('OidcService', () => {
 				user,
 				idTokenClaims,
 				idTokenClaims,
-				'valid-access-token',
+				{
+					instanceRole: undefined,
+					projectRoleMapping: undefined,
+					accessTokenClaimsConsulted: false,
+				},
 			);
 			expect(logger.warn).toHaveBeenCalledWith(
 				'Userinfo request failed, falling back to ID token claims',
@@ -756,7 +760,11 @@ describe('OidcService', () => {
 					email_verified: true,
 					email: 'john.doe@test.com',
 				},
-				'valid-access-token',
+				{
+					instanceRole: undefined,
+					projectRoleMapping: undefined,
+					accessTokenClaimsConsulted: false,
+				},
 			);
 		});
 
@@ -797,7 +805,11 @@ describe('OidcService', () => {
 					email_verified: true,
 					email: 'john.doe@test.com',
 				},
-				'valid-access-token',
+				{
+					instanceRole: undefined,
+					projectRoleMapping: undefined,
+					accessTokenClaimsConsulted: false,
+				},
 			);
 		});
 
@@ -1073,7 +1085,10 @@ describe('OidcService', () => {
 				id: 'resolver-a',
 				config: 'encrypted-config',
 			} as DynamicCredentialResolver);
-			vi.mocked(cipher.decryptV2).mockResolvedValue(JSON.stringify({ validation }));
+			vi.mocked(cipher.decryptV2).mockImplementation(async (value: string) => {
+				if (value === 'encrypted-config') return JSON.stringify({ validation });
+				return JSON.stringify({ clientId: mockOidcConfig.clientId });
+			});
 		};
 
 		const enableSeeding = (overrides: Record<string, unknown> = {}) =>
@@ -1136,6 +1151,9 @@ describe('OidcService', () => {
 			workflowRepository.findByIds.mockResolvedValue([]);
 			graphTokenExchanger.exchange.mockResolvedValue(graphTokens);
 			oauthService.saveDynamicCredential.mockResolvedValue(undefined);
+			vi.mocked(cipher.decryptV2).mockResolvedValue(
+				JSON.stringify({ clientId: mockOidcConfig.clientId }),
+			);
 		});
 
 		it('does nothing when auto-seed is disabled', async () => {
@@ -1336,11 +1354,58 @@ describe('OidcService', () => {
 
 				expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(2);
 				expect(resolverRepository.findOneBy).toHaveBeenCalledTimes(1);
-				expect(cipher.decryptV2).toHaveBeenCalledTimes(1);
+				expect(
+					vi.mocked(cipher.decryptV2).mock.calls.filter(([value]) => value === 'encrypted-config'),
+				).toHaveLength(1);
 			});
 		});
 
 		describe('candidate discovery', () => {
+			it('skips non-Graph credentials and credentials with a different OAuth clientId', async () => {
+				enableSeeding();
+				credentialsRepository.findResolvableByResolverIds.mockResolvedValue([
+					credential({ id: 'cred-jira', type: 'jiraSoftwareCloudApi' }),
+					credential({
+						id: 'cred-other-app',
+						type: 'microsoftOutlookOAuth2Api',
+						data: 'encrypted-other-client',
+					}),
+					credential({ id: 'cred-valid', type: 'microsoftOutlookOAuth2Api' }),
+				]);
+				vi.mocked(cipher.decryptV2).mockImplementation(async (value: string) => {
+					if (value === 'encrypted-other-client') {
+						return JSON.stringify({ clientId: 'different-entra-app-id' });
+					}
+					return JSON.stringify({ clientId: mockOidcConfig.clientId });
+				});
+
+				await login();
+
+				expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(1);
+				expect(seededWith().seededCredential.id).toBe('cred-valid');
+			});
+
+			it('seeds an unbound credential shared by workflows under every opted-in resolver', async () => {
+				enableSeeding();
+				resolverRepository.findIdsByOidcSeedSource.mockResolvedValue(['resolver-a', 'resolver-b']);
+				credentialsRepository.findResolvableByResolverIds.mockResolvedValue([]);
+				workflowRepository.findByCredentialResolverId
+					.mockResolvedValueOnce([{ id: 'wf-a' } as WorkflowEntity])
+					.mockResolvedValueOnce([{ id: 'wf-b' } as WorkflowEntity]);
+				workflowRepository.findByIds
+					.mockResolvedValueOnce([workflowUsing('cred-shared')])
+					.mockResolvedValueOnce([workflowUsing('cred-shared')]);
+				credentialsRepository.findResolvableByIds.mockResolvedValue([
+					credential({ id: 'cred-shared', resolverId: null }),
+				]);
+
+				await login();
+
+				expect(oauthService.saveDynamicCredential).toHaveBeenCalledTimes(2);
+				expect(seededWith(0).resolverId).toBe('resolver-a');
+				expect(seededWith(1).resolverId).toBe('resolver-b');
+			});
+
 			it('seeds every credential bound to an opted-in resolver', async () => {
 				enableSeeding();
 				resolverRepository.findIdsByOidcSeedSource.mockResolvedValue(['resolver-a', 'resolver-b']);
@@ -1677,7 +1742,7 @@ describe('OidcService', () => {
 			);
 		});
 
-		it('falls back to an IdP-standard claim when the configured instance role claim is missing', async () => {
+		it('logs a diagnostic warning but does not use unmapped claim keys when the configured instance role claim is missing', async () => {
 			vi.mocked(client.authorizationCodeGrant).mockResolvedValue({
 				access_token: 'valid-access-token',
 				token_type: 'bearer',
@@ -1694,16 +1759,20 @@ describe('OidcService', () => {
 
 			expect(provisioningService.provisionInstanceRoleForUser).toHaveBeenCalledWith(
 				user,
-				'global:admin',
+				undefined,
 			);
 			expect(logger.warn).toHaveBeenCalledWith(
-				expect.stringContaining('using IdP-standard fallback'),
-				{ userId: user.id, configuredClaimName: 'n8n_instance_role', fallbackUsed: 'roles' },
+				expect.stringContaining('configured instance role claim was missing'),
+				{ configuredClaimName: 'n8n_instance_role', candidateClaimFound: 'roles' },
 			);
 		});
 
 		describe('access token fallback (Azure Entra v1 token edge case)', () => {
-			const buildJwt = (payload: object): string => {
+			let signAccessToken: (payload: Record<string, unknown>, aud?: string) => Promise<string>;
+			const jwksUri = 'https://idp.example.com/.well-known/jwks.json';
+			const issuer = 'https://idp.example.com';
+
+			const buildUnsignedJwt = (payload: object): string => {
 				const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString(
 					'base64url',
 				);
@@ -1726,7 +1795,43 @@ describe('OidcService', () => {
 					oidcService.generateNonce().signed,
 				);
 
-			beforeEach(() => {
+			beforeEach(async () => {
+				const { exportJWK, generateKeyPair, SignJWT } = await import('jose');
+				const { privateKey, publicKey } = await generateKeyPair('RS256');
+				const publicJwk = { ...(await exportJWK(publicKey)), kid: 'test-kid', use: 'sig' };
+
+				signAccessToken = async (
+					payload: Record<string, unknown>,
+					aud = oidcService['oidcConfig'].clientId || 'test-client-id',
+				) =>
+					await new SignJWT(payload)
+						.setProtectedHeader({ alg: 'RS256', kid: 'test-kid' })
+						.setIssuer(issuer)
+						.setAudience(aud)
+						.setExpirationTime('5m')
+						.sign(privateKey);
+
+				oidcService['oidcConfig'] = {
+					...oidcService['oidcConfig'],
+					clientId: 'test-client-id',
+				};
+				oidcService['jwksCache'] = null;
+				// @ts-expect-error - getOidcConfiguration is private and only accessible within class 'OidcService'
+				oidcService.getOidcConfiguration = vi.fn().mockResolvedValue({
+					serverMetadata: () => ({
+						issuer,
+						jwks_uri: jwksUri,
+						userinfo_endpoint: 'https://idp.example.com/userinfo',
+					}),
+				});
+				outboundHttp.transport = vi.fn().mockReturnValue({
+					asCustomFetch: () =>
+						vi.fn().mockResolvedValue({
+							ok: true,
+							json: async () => ({ keys: [publicJwk] }),
+						}),
+				});
+
 				provisioningService.isExpressionMappingEnabled = vi.fn().mockResolvedValue(false);
 				provisioningService.getConfig = vi.fn().mockResolvedValue({
 					scopesInstanceRoleClaimName: 'roles',
@@ -1738,15 +1843,18 @@ describe('OidcService', () => {
 				authIdentityRepository.findOne = vi.fn().mockResolvedValue({ user });
 			});
 
-			it('uses access-token claims when ID token has no roles claim', async () => {
-				mockTokens(buildJwt({ sub: 'user-123', roles: 'global:admin' }), { sub: 'user-123' });
+			it('uses verified access-token claims for both login gate and provisioning when ID token has no roles claim', async () => {
+				const signedToken = await signAccessToken({ sub: 'user-123', roles: ['global:admin'] });
+				mockTokens(signedToken, { sub: 'user-123' });
 
 				await login();
 
-				expect(provisioningService.provisionInstanceRoleForUser).toHaveBeenCalledWith(
-					user,
+				expect(provisioningService.assertSsoLoginAllowed).toHaveBeenCalledWith(expect.anything(), [
 					'global:admin',
-				);
+				]);
+				expect(provisioningService.provisionInstanceRoleForUser).toHaveBeenCalledWith(user, [
+					'global:admin',
+				]);
 				expect(logger.info).toHaveBeenCalledWith(
 					'OIDC provisioning lookup',
 					expect.objectContaining({
@@ -1756,8 +1864,35 @@ describe('OidcService', () => {
 				);
 			});
 
+			it('rejects unverified or wrong-audience access tokens instead of reading their claims', async () => {
+				mockTokens(buildUnsignedJwt({ sub: 'user-123', roles: 'global:admin' }), {
+					sub: 'user-123',
+				});
+
+				await login();
+
+				expect(provisioningService.provisionInstanceRoleForUser).toHaveBeenCalledWith(
+					user,
+					undefined,
+				);
+
+				const graphToken = await signAccessToken(
+					{ sub: 'user-123', roles: 'global:admin' },
+					'https://graph.microsoft.com',
+				);
+				mockTokens(graphToken, { sub: 'user-123' });
+
+				await login();
+
+				expect(provisioningService.provisionInstanceRoleForUser).toHaveBeenLastCalledWith(
+					user,
+					undefined,
+				);
+			});
+
 			it('does not consult access-token claims when ID token already provides roles', async () => {
-				mockTokens(buildJwt({ sub: 'user-123', roles: 'global:owner' }), {
+				const signedToken = await signAccessToken({ sub: 'user-123', roles: 'global:owner' });
+				mockTokens(signedToken, {
 					sub: 'user-123',
 					roles: 'global:admin',
 					n8n_projects: ['proj-1:editor'],
@@ -1776,7 +1911,8 @@ describe('OidcService', () => {
 			});
 
 			it('passes undefined through when neither ID token nor access token has roles', async () => {
-				mockTokens(buildJwt({ sub: 'user-123' }), { sub: 'user-123' });
+				const signedToken = await signAccessToken({ sub: 'user-123' });
+				mockTokens(signedToken, { sub: 'user-123' });
 
 				await login();
 
@@ -1797,7 +1933,7 @@ describe('OidcService', () => {
 				);
 			});
 
-			it('uses access-token claims for project role mapping when ID token has none', async () => {
+			it('uses verified access-token claims for project role mapping when ID token has none', async () => {
 				provisioningService.getConfig = vi.fn().mockResolvedValue({
 					scopesInstanceRoleClaimName: 'roles',
 					scopesProjectsRolesClaimName: 'n8n_projects',
@@ -1805,7 +1941,11 @@ describe('OidcService', () => {
 					scopesProvisionProjectRoles: true,
 				});
 				provisioningService.provisionProjectRolesForUser = vi.fn().mockResolvedValue(undefined);
-				mockTokens(buildJwt({ sub: 'user-123', n8n_projects: ['proj-1:editor'] }), {
+				const signedToken = await signAccessToken({
+					sub: 'user-123',
+					n8n_projects: ['proj-1:editor'],
+				});
+				mockTokens(signedToken, {
 					sub: 'user-123',
 				});
 

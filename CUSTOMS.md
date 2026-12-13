@@ -58,9 +58,12 @@ code is gone. Only a one-time data migration stays.
 - **Migration:** `packages/@n8n/db/src/migrations/common/1796300000000-MigrateNodeGovernanceToTypeAvailabilityPolicies.ts`
   (class `MigrateNodeGovernanceToTypeAvailabilityPolicies`). A SQLite subclass in
   `.../migrations/sqlite/` runs it through `withFKsDisabled`.
-- **Behaviour:** the legacy `delegate` precedence is translated to the upstream
-  policy model. The `credential-types` default needs care: check the migration
-  test before you change it.
+- **Behaviour:** converts legacy `node_governance_*` rows into upstream
+  `type_availability_policy` scopes and attachments. Legacy tables, the
+  `project.governanceDefaultBehavior` column, and legacy settings are kept
+  intact in this release so older fork instances survive rolling upgrades;
+  schedule their destructive drop in the next release after pre-3.5.6 pods
+  are drained.
 - **Moved:** the §1 logout-state reset in `app/init/index.ts` now belongs to §3.
 - **Tests:** `.../migrations/__tests__/1796300000000-migrate-node-governance-to-type-availability-policies.test.ts`.
 - **Upgrade rule:** keep the migration slot `1796300000000` free upstream. If
@@ -186,7 +189,7 @@ conflicts. `.github/` is byte-identical to the upstream tag. The old state is in
 
 **Key files**
 - `packages/cli/src/modules/sso-oidc/oidc.service.ee.ts`, `services/graph-token-exchanger.service.ts`, `services/oidc-webhook-seeder.service.ts` and their tests
-- `packages/@n8n/db/src/migrations/common/1785500832627-AddOidcSeedSourceToCredentialResolver.ts` (generated indexes are not tracked; see `packages/@n8n/db/scripts/generate-migration-index.mjs`)
+- `packages/@n8n/db/src/migrations/common/1796300000001-AddOidcSeedSourceToCredentialResolver.ts` (generated indexes are not tracked; see `packages/@n8n/db/scripts/generate-migration-index.mjs`)
 - `packages/frontend/editor-ui/src/features/resolvers/components/CredentialResolverEditModal.vue` and its test
 - `packages/@n8n/config/src/configs/endpoints.config.ts` (metric flags)
 
@@ -199,7 +202,7 @@ conflicts. `.github/` is byte-identical to the upstream tag. The old state is in
 - Users link by `email` only.
 - `negativeCache` is bounded in size.
 - A lazy-seed Prometheus metric counts webhook seeds.
-- The migration slot `1785500832627` must stay free upstream.
+- The migration slot `1796300000001` must stay free upstream.
 
 ### 11. Generic SaaS OAuth2 Dynamic Credentials
 
@@ -321,7 +324,7 @@ git grep -nE 'execution_mode|project_id' "$T" -- packages/cli/src/metrics/promet
 git show "$T:docker/docker-bake.hcl" | grep -nE 'target|isolated-vm|node-gyp'
 
 # §10 migration slot (expect 0 hits upstream)
-git ls-tree -r --name-only "$T" -- packages/@n8n/db/src/migrations/common | grep 1785500832627
+git ls-tree -r --name-only "$T" -- packages/@n8n/db/src/migrations/common | grep 1796300000001
 
 # §12 must survive every rebase (expect hits on HEAD)
 git grep -nE 'canRevealDynamicCredentialsExecution|isSelfManualReveal' HEAD -- packages/cli/src/modules/redaction/executions/execution-redaction.service.ts

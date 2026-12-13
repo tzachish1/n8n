@@ -557,11 +557,13 @@ onMounted(async () => {
 							</div>
 
 							<div :class="$style.formGroup">
-								<label :class="$style.label">
+								<label for="credential-resolver-oidc-seed-source" :class="$style.label">
 									{{ i18n.baseText('credentialResolverEdit.oidcSeedSource.label') }}
 								</label>
 								<N8nSelect
+									id="credential-resolver-oidc-seed-source"
 									v-model="oidcSeedSource"
+									:aria-label="i18n.baseText('credentialResolverEdit.oidcSeedSource.label')"
 									:placeholder="i18n.baseText('credentialResolverEdit.oidcSeedSource.placeholder')"
 									data-test-id="credential-resolver-oidc-seed-source-select"
 									@update:model-value="
