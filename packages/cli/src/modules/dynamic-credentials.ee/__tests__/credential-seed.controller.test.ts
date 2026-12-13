@@ -14,7 +14,6 @@ import { mock } from 'vitest-mock-extended';
 
 import { CredentialTypes } from '@/credential-types';
 import { DynamicCredentialsProxy } from '@/credentials/dynamic-credentials-proxy';
-import { EnterpriseCredentialsService } from '@/credentials/credentials.service.ee';
 import { CredentialSeedController } from '@/modules/dynamic-credentials.ee/credential-seed.controller';
 import { DynamicCredentialResolverRepository } from '@/modules/dynamic-credentials.ee/database/repositories/credential-resolver.repository';
 import type { DynamicCredentialResolver } from '@/modules/dynamic-credentials.ee/database/entities/credential-resolver';
@@ -27,7 +26,6 @@ vi.mock('../utils', () => ({
 }));
 
 describe('CredentialSeedController', () => {
-	const enterpriseCredentialsService = mockInstance(EnterpriseCredentialsService);
 	const oauthService = mockInstance(OauthService);
 	const resolverRepository = mockInstance(DynamicCredentialResolverRepository);
 	mockInstance(DynamicCredentialCorsService);

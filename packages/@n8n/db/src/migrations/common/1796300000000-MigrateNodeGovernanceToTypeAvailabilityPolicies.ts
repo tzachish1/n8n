@@ -504,8 +504,12 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 			(plan.defaultAction === 'delegate' && existingScope.defaultAction === 'allow')
 		) {
 			await runQuery(
-				`UPDATE ${escape.tableName(SCOPE_TABLE)} SET ${column('defaultAction')} = :defaultAction WHERE ${column('id')} = :id`,
-				{ defaultAction: plan.defaultAction, id: existingScope.id },
+				`UPDATE ${escape.tableName(SCOPE_TABLE)}
+				SET ${column('defaultAction')} = :defaultAction,
+					${column('version')} = ${column('version')} + 1,
+					${column('updatedBy')} = :updatedBy
+				WHERE ${column('id')} = :id`,
+				{ defaultAction: plan.defaultAction, updatedBy: UPDATED_BY, id: existingScope.id },
 			);
 			ctx.logger.warn(
 				`[${ctx.migrationName}] Tightened existing ${plan.kind} scope of ${plan.projectId ?? 'the instance'} from defaultAction="${existingScope.defaultAction}" to "${plan.defaultAction}" to preserve legacy governance block default.`,
@@ -517,13 +521,15 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 		const existingAttachments = await runQuery<
 			Array<{ rules: unknown; priority: number | string; isFloor?: boolean | number }>
 		>(
-			`SELECT p.${column('rules')} AS rules, a.${column('priority')} AS priority, a.${column('isFloor')} AS isFloor
+			`SELECT p.${column('rules')} AS rules, a.${column('priority')} AS priority, a.${column('isFloor')} AS ${column('isFloor')}
 			FROM ${escape.tableName(ATTACHMENT_TABLE)} a
 			JOIN ${escape.tableName(POLICY_TABLE)} p ON p.${column('id')} = a.${column('policyId')}
 			WHERE a.${column('scopeId')} = :scopeId`,
 			{ scopeId: existingScope.id },
 		);
 
+		const INT32_MIN = -2147483648;
+		const INT32_MAX = 2147483647;
 		const existingKeys = new Set<string>();
 		let hasFloor = false;
 		let minFloorPriority = 0;
@@ -556,6 +562,59 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 			(rule) => !existingKeys.has(`${rule.action}:${rule.selector.kind}:${rule.selector.value}`),
 		);
 		if (missingRules.length === 0) return 0;
+
+		const renumberTier = async (isFloor: boolean, startAt: number): Promise<number> => {
+			const tierRows = await runQuery<Array<{ policyId: string; priority: number | string }>>(
+				`SELECT ${column('policyId')} AS ${column('policyId')}, ${column('priority')} AS priority
+				FROM ${escape.tableName(ATTACHMENT_TABLE)}
+				WHERE ${column('scopeId')} = :scopeId AND ${column('isFloor')} = :isFloor
+				ORDER BY ${column('priority')} ASC`,
+				{ scopeId: existingScope.id, isFloor },
+			);
+			const usedPriorities = new Set(tierRows.map((r) => Number(r.priority)));
+			// Move any row whose target slot is occupied to a free temporary slot first.
+			let tempSlot = startAt + tierRows.length;
+			for (let idx = 0; idx < tierRows.length; idx++) {
+				const target = startAt + idx;
+				const current = Number(tierRows[idx].priority);
+				if (current === target) continue;
+				if (usedPriorities.has(target)) {
+					while (usedPriorities.has(tempSlot)) tempSlot++;
+					await runQuery(
+						`UPDATE ${escape.tableName(ATTACHMENT_TABLE)}
+						SET ${column('priority')} = :nextPriority
+						WHERE ${column('scopeId')} = :scopeId AND ${column('policyId')} = :policyId AND ${column('isFloor')} = :isFloor`,
+						{
+							nextPriority: tempSlot,
+							scopeId: existingScope.id,
+							policyId: tierRows[idx].policyId,
+							isFloor,
+						},
+					);
+					usedPriorities.delete(current);
+					usedPriorities.add(tempSlot);
+					tierRows[idx].priority = tempSlot;
+					tempSlot++;
+				}
+			}
+			for (let idx = 0; idx < tierRows.length; idx++) {
+				const target = startAt + idx;
+				const current = Number(tierRows[idx].priority);
+				if (current === target) continue;
+				await runQuery(
+					`UPDATE ${escape.tableName(ATTACHMENT_TABLE)}
+					SET ${column('priority')} = :nextPriority
+					WHERE ${column('scopeId')} = :scopeId AND ${column('policyId')} = :policyId AND ${column('isFloor')} = :isFloor`,
+					{
+						nextPriority: target,
+						scopeId: existingScope.id,
+						policyId: tierRows[idx].policyId,
+						isFloor,
+					},
+				);
+			}
+			return startAt + tierRows.length;
+		};
 
 		// Attach legacy deny rules ahead of existing attachments (in the floor tier if
 		// floor attachments exist) so broader allows cannot shadow explicit legacy blocks;
@@ -594,9 +653,18 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 
 		if (missingDenyRules.length > 0) {
 			if (hasFloor) {
-				await attachRules(missingDenyRules, minFloorPriority - 1, true);
+				let denyPriority = minFloorPriority - 1;
+				if (denyPriority < INT32_MIN) {
+					await renumberTier(true, 1);
+					denyPriority = 0;
+				}
+				await attachRules(missingDenyRules, denyPriority, true);
 			} else {
-				const denyPriority = hasNormal ? minNormalPriority - 1 : 0;
+				let denyPriority = hasNormal ? minNormalPriority - 1 : 0;
+				if (denyPriority < INT32_MIN) {
+					maxNormalPriority = (await renumberTier(false, 1)) - 1;
+					denyPriority = 0;
+				}
 				await attachRules(missingDenyRules, denyPriority, false);
 				if (!hasNormal) {
 					maxNormalPriority = denyPriority;
@@ -606,7 +674,10 @@ export class MigrateNodeGovernanceToTypeAvailabilityPolicies1796300000000
 		}
 
 		if (missingAllowRules.length > 0) {
-			const allowPriority = hasNormal ? maxNormalPriority + 1 : 0;
+			let allowPriority = hasNormal ? maxNormalPriority + 1 : 0;
+			if (allowPriority > INT32_MAX) {
+				allowPriority = await renumberTier(false, 0);
+			}
 			await attachRules(missingAllowRules, allowPriority, false);
 		}
 

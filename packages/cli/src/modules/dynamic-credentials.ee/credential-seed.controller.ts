@@ -11,7 +11,6 @@ import { z } from 'zod';
 
 import { CredentialTypes } from '@/credential-types';
 import { DynamicCredentialsProxy } from '@/credentials/dynamic-credentials-proxy';
-import { EnterpriseCredentialsService } from '@/credentials/credentials.service.ee';
 import { OauthService } from '@/oauth/oauth.service';
 
 import { DynamicCredentialResolverRepository } from './database/repositories/credential-resolver.repository';
@@ -47,7 +46,6 @@ export type SeedBody = z.infer<typeof SeedBodySchema>;
 @RestController('/credentials')
 export class CredentialSeedController {
 	constructor(
-		private readonly enterpriseCredentialsService: EnterpriseCredentialsService,
 		private readonly oauthService: OauthService,
 		private readonly resolverRepository: DynamicCredentialResolverRepository,
 		private readonly dynamicCredentialCorsService: DynamicCredentialCorsService,

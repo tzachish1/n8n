@@ -1321,30 +1321,34 @@ export class OidcService {
 	}
 
 	private isReloading = false;
+	private reloadPending = false;
 
 	@OnPubSubEvent('reload-oidc-config')
 	async reload(): Promise<void> {
 		if (this.isReloading) {
-			this.logger.warn('OIDC configuration reload already in progress');
+			this.reloadPending = true;
 			return;
 		}
 		this.isReloading = true;
 		try {
-			this.logger.debug('OIDC configuration changed, starting to load it from the database');
-			const configFromDB = await this.loadConfigurationFromDatabase(true);
-			if (configFromDB) {
-				this.oidcConfig = configFromDB;
-				this.cachedOidcConfiguration = undefined;
-			} else {
-				this.logger.warn('OIDC configuration not found in database, ignoring reload message');
-			}
-			await reloadAuthenticationMethod();
+			do {
+				this.reloadPending = false;
+				this.logger.debug('OIDC configuration changed, starting to load it from the database');
+				const configFromDB = await this.loadConfigurationFromDatabase(true);
+				if (configFromDB) {
+					this.oidcConfig = configFromDB;
+					this.cachedOidcConfiguration = undefined;
+				} else {
+					this.logger.warn('OIDC configuration not found in database, ignoring reload message');
+				}
+				await reloadAuthenticationMethod();
 
-			const isOidcLoginEnabled = isOidcCurrentAuthenticationMethod();
+				const isOidcLoginEnabled = isOidcCurrentAuthenticationMethod();
 
-			this.logger.debug(`OIDC login is now ${isOidcLoginEnabled ? 'enabled' : 'disabled'}.`);
+				this.logger.debug(`OIDC login is now ${isOidcLoginEnabled ? 'enabled' : 'disabled'}.`);
 
-			Container.get(GlobalConfig).sso.oidc.loginEnabled = isOidcLoginEnabled;
+				Container.get(GlobalConfig).sso.oidc.loginEnabled = isOidcLoginEnabled;
+			} while (this.reloadPending);
 		} catch (error) {
 			this.logger.error('OIDC configuration changed, failed to reload OIDC configuration', {
 				error,
