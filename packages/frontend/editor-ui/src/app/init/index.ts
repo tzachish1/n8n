@@ -50,6 +50,8 @@ export const state = {
 	initialized: false,
 };
 let authenticatedFeaturesInitialized = false;
+// Keyed by Pinia instance: logout re-runs `initializeCore()`, and the users store keeps every hook.
+const appsWithAuthenticationHooks = new WeakSet<object>();
 
 /** Shows a toast that stays open and tells the user that the editor cannot connect to n8n. */
 function showStartupErrorToast() {
@@ -322,6 +324,11 @@ export async function initializeAuthenticatedFeatures(
 
 function registerAuthenticationHooks() {
 	const rootStore = useRootStore();
+	if (appsWithAuthenticationHooks.has(rootStore)) {
+		return;
+	}
+	appsWithAuthenticationHooks.add(rootStore);
+
 	const usersStore = useUsersStore();
 	const cloudPlanStore = useCloudPlanStore();
 	const postHogStore = usePostHog();
@@ -393,5 +400,7 @@ function registerAuthenticationHooks() {
 		favoritesStore.reset();
 		// So a soft-redirect re-login (no page reload) re-fetches per-user data.
 		authenticatedFeaturesInitialized = false;
+		// And lets the next navigation re-run core init, as on a fresh page load.
+		state.initialized = false;
 	});
 }

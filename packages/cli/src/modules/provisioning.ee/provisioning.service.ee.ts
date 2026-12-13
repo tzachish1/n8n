@@ -70,7 +70,7 @@ export class ProvisioningService {
 		return this.provisioningConfig;
 	}
 
-	async provisionInstanceRoleForUser(user: User, roleSlug: unknown) {
+	async provisionInstanceRoleForUser(user: Person, roleSlug: unknown) {
 		if (!(await this.isInstanceRoleProvisioningEnabled())) {
 			return;
 		}
@@ -110,10 +110,24 @@ export class ProvisioningService {
 
 		// No need to update record if the role hasn't changed
 		if (user.role.slug !== dbRole.slug) {
+			const previousRole = user.role.slug;
 			await this.userService.changeUserRole(user, { newRoleName: dbRole.slug });
+
+			this.logger.info('SSO instance role provisioning: user role updated', {
+				userId: user.id,
+				userEmail: user.email,
+				previousRole,
+				newRole: dbRole.slug,
+			});
 
 			this.eventService.emit('sso-user-instance-role-updated', {
 				userId: user.id,
+				role: dbRole.slug,
+			});
+		} else {
+			this.logger.debug('SSO instance role provisioning: role unchanged', {
+				userId: user.id,
+				userEmail: user.email,
 				role: dbRole.slug,
 			});
 		}
@@ -124,23 +138,13 @@ export class ProvisioningService {
 	 * applying the configured default condition when the claim is missing or
 	 * unrecognised. Returns null when no role should be assigned.
 	 */
-	private async resolveClaimedInstanceRole(user: User, roleSlug: unknown): Promise<Role | null> {
-		if (typeof roleSlug === 'string') {
-			const dbRole = await this.roleRepository.findOne({ where: { slug: roleSlug } });
-			if (dbRole?.roleType === 'global') {
-				return dbRole;
-			}
-			this.logger.warn(
-				dbRole
-					? `Instance role claim ${roleSlug} is not a global role`
-					: `A role matching the claimed slug ${roleSlug} was not found`,
-				{ userId: user.id, roleSlug },
-			);
-		} else if (roleSlug !== undefined && roleSlug !== null) {
-			this.logger.warn(
-				`Invalid instance role claim: expected string, received ${typeof roleSlug}`,
-				{ userId: user.id, roleSlug },
-			);
+	private async resolveClaimedInstanceRole(user: Person, roleSlug: unknown): Promise<Role | null> {
+		const matchedRole = await this.resolveGlobalRoleFromClaim(roleSlug, {
+			allowReserved: true,
+			userId: user.id,
+		});
+		if (matchedRole) {
+			return matchedRole;
 		}
 
 		const { defaultInstanceRole } = await this.getConfig();
@@ -456,20 +460,22 @@ export class ProvisioningService {
 	async loadConfigurationFromDatabase(): Promise<ProvisioningConfigDto | undefined> {
 		const configFromDB = await this.settingsRepository.findByKey(PROVISIONING_PREFERENCES_DB_KEY);
 
-		if (configFromDB) {
-			try {
-				const configValue = jsonParse<ProvisioningConfigDto>(configFromDB.value);
+		if (!configFromDB) return undefined;
 
-				return ProvisioningConfigDto.parse(configValue);
-			} catch (error) {
-				this.logger.warn(
-					'Failed to load Provisioning configuration from database, falling back to default configuration.',
+		try {
+			const configValue = jsonParse<Record<string, unknown>>(configFromDB.value);
 
-					{ error },
-				);
-			}
+			// Rows written by older versions can lack fields that are now required
+			// (e.g. `scopesUseExpressionMapping`). Merging env defaults underneath keeps
+			// them valid instead of discarding the whole row.
+			return ProvisioningConfigDto.parse({ ...this.globalConfig.sso.provisioning, ...configValue });
+		} catch (error) {
+			this.logger.warn(
+				'Failed to load Provisioning configuration from database, falling back to default configuration.',
+				{ error },
+			);
+			return undefined;
 		}
-		return undefined;
 	}
 
 	async loadConfig(): Promise<ProvisioningConfigDto> {
@@ -757,12 +763,90 @@ export class ProvisioningService {
 	}
 
 	private async isAssignableGlobalRole(roleSlug: unknown): Promise<boolean> {
-		if (typeof roleSlug !== 'string' || roleSlug.length === 0) return false;
 		// Provisioning can never assign a reserved role, so such a claim does not
 		// count as a role assignment and cannot bypass a Block default condition.
-		if (isReservedGlobalRole(roleSlug)) return false;
-		const role = await this.roleRepository.findOne({ where: { slug: roleSlug } });
-		return role?.roleType === 'global';
+		const role = await this.resolveGlobalRoleFromClaim(roleSlug, { allowReserved: false });
+		return role !== null;
+	}
+
+	/**
+	 * Validates a string or string-array role claim against global roles.
+	 * Accepts a single unambiguous match and rejects multiple matches (fail-closed)
+	 * so token array order never decides privilege.
+	 */
+	private async resolveGlobalRoleFromClaim(
+		roleClaim: unknown,
+		options: { allowReserved: boolean; userId?: string },
+	): Promise<Role | null> {
+		let candidateSlugs: string[];
+
+		if (typeof roleClaim === 'string') {
+			if (roleClaim.length === 0) return null;
+			candidateSlugs = [roleClaim];
+		} else if (Array.isArray(roleClaim)) {
+			const uniqueSlugs = new Set<string>();
+			for (const entry of roleClaim) {
+				if (typeof entry === 'string' && entry.length > 0) {
+					uniqueSlugs.add(entry);
+				} else if (entry !== undefined && entry !== null) {
+					this.logger.warn(
+						`Invalid instance role claim entry: expected string, received ${typeof entry}`,
+						{ userId: options.userId },
+					);
+				}
+			}
+			candidateSlugs = [...uniqueSlugs];
+			if (candidateSlugs.length === 0) return null;
+		} else {
+			if (roleClaim !== undefined && roleClaim !== null) {
+				this.logger.warn(
+					`Invalid instance role claim: expected string or string[], received ${typeof roleClaim}`,
+					{ userId: options.userId, roleSlug: roleClaim },
+				);
+			}
+			return null;
+		}
+
+		const matchedRoles: Role[] = [];
+		for (const slug of candidateSlugs) {
+			if (!options.allowReserved && isReservedGlobalRole(slug)) {
+				continue;
+			}
+			const dbRole = await this.roleRepository.findOne({ where: { slug } });
+			if (dbRole?.roleType === 'global') {
+				matchedRoles.push(dbRole);
+			} else if (candidateSlugs.length === 1) {
+				this.logger.warn(
+					dbRole
+						? `Instance role claim ${slug} is not a global role`
+						: `A role matching the claimed slug ${slug} was not found`,
+					{ userId: options.userId, roleSlug: slug },
+				);
+			}
+		}
+
+		if (matchedRoles.length === 1) {
+			return matchedRoles[0];
+		}
+
+		if (matchedRoles.length > 1) {
+			this.logger.warn(
+				'Ambiguous instance role claim: multiple global roles matched; rejecting to avoid order-dependent privilege assignment',
+				{
+					userId: options.userId,
+					matchedSlugs: matchedRoles.map((role) => role.slug).sort(),
+				},
+			);
+			return null;
+		}
+
+		if (candidateSlugs.length > 1) {
+			this.logger.warn('No assignable global role matched the instance role claim array', {
+				userId: options.userId,
+			});
+		}
+
+		return null;
 	}
 
 	async provisionExpressionMappedRolesForUser(

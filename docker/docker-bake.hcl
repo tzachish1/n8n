@@ -33,6 +33,8 @@ variable "DEBIAN_BUILDER_IMAGE" {
 variable "RUNTIME_IMAGE" {
   default = "n8nio/base:26.13.1-5a2083cbed85fb0715f7adbf1b8f855848057f29@sha256:9b98fef7dc786a6dc49af6ae08759e750afa381e9d0ec9d5d28820983c96e206"
 }
+# Match the Alpine runtime pin's NODE_VERSION environment, which scratch does not inherit.
+variable "RUNTIME_NODE_VERSION" { default = "26.13.1-r0" }
 variable "DEBIAN_RUNTIME_IMAGE" {
   default = "n8nio/base:26.13.1-debian-5a2083cbed85fb0715f7adbf1b8f855848057f29@sha256:56b695a47c5df1d7b8e8670142b344bea582a8841a9cdda0281d2bb51b95ec03"
 }
@@ -120,10 +122,12 @@ target "_app" {
 target "n8n" {
   inherits   = ["_app"]
   dockerfile = "docker/images/n8n/Dockerfile"
+  target     = "runtime"
   tags       = tags(N8N_TAGS, "${IMAGE_BASE_NAME}:${IMAGE_TAG}")
   args = {
     BUILDER_IMAGE              = N8N_BUILDER_IMAGE
     RUNTIME_IMAGE              = RUNTIME_IMAGE
+    RUNTIME_NODE_VERSION       = RUNTIME_NODE_VERSION
     ENABLE_POINTER_COMPRESSION = "false"
   }
 }

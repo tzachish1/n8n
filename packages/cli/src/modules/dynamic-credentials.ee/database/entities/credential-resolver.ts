@@ -13,6 +13,13 @@ export class DynamicCredentialResolver extends WithTimestampsAndStringId {
 	@Column({ type: 'text' })
 	config: string;
 
+	/**
+	 * Capture source for OIDC-driven seeding (`'oidc'`), or `null` to opt out. A string
+	 * rather than a boolean so other sources need no migration.
+	 */
+	@Column({ type: 'varchar', length: 64, nullable: true })
+	oidcSeedSource?: string | null;
+
 	/** Decrypted config, not persisted to the database */
 	decryptedConfig?: CredentialResolverConfiguration;
 }

@@ -24,7 +24,8 @@ COPY ./compiled/node_modules/.pnpm/isolated-vm@*/node_modules/isolated-vm /build
 WORKDIR /build/isolated-vm
 # node-gyp-build reads /etc/alpine-release to find musl. DHI Alpine does not
 # have that file, so the loader uses the glibc prebuild and crashes.
-RUN rm -rf prebuilds && node "$NODE_GYP" rebuild --release -j max
+# Serialize compilation to avoid build races under emulation.
+RUN rm -rf prebuilds && node "$NODE_GYP" rebuild --release -j 1
 
 # sqlite3 needs node-addon-api for the headers, and `tar` because a gyp action
 # unpacks the sqlite source. pnpm gives each package its own directory, so the
@@ -51,7 +52,7 @@ RUN BUILD_LIBRDKAFKA=0 node "$NODE_GYP" rebuild --release
 
 # A separate workflow builds the base image. A new base reaches this image only
 # when you change its pin in docker/docker-bake.hcl.
-FROM ${RUNTIME_IMAGE}
+FROM ${RUNTIME_IMAGE} AS base
 
 # Replace the base image's stock Node with our compiled Node from BUILDER_IMAGE.
 # Keeping this above release metadata ARGs/ENV and `COPY ./compiled` decouples
@@ -67,17 +68,6 @@ ARG ENABLE_POINTER_COMPRESSION
 RUN node --version \
     && node -e 'const want = process.env.ENABLE_POINTER_COMPRESSION === "true", got = Boolean(process.config.variables.v8_enable_pointer_compression); if (process.execPath !== "/usr/local/bin/node") throw new Error("expected /usr/local/bin/node, got " + process.execPath); if (!/-n8n\.\d+$/.test(process.versions.v8)) throw new Error("V8 " + process.versions.v8 + " has no n8n patch suffix"); if (want !== got) throw new Error("pointer compression is " + (got ? "on" : "off") + ", expected " + (want ? "on" : "off"));' \
     && ln -sf /usr/local/bin/node /usr/bin/node
-
-ARG N8N_VERSION
-ARG N8N_RELEASE_TYPE=dev
-ARG IMAGE_DESCRIPTION="Workflow Automation Tool"
-ENV NODE_ENV=production
-ENV N8N_RELEASE_TYPE=${N8N_RELEASE_TYPE}
-ENV SHELL=/bin/sh
-# Restrict GraphicsMagick to its commonly used coder set.
-ENV MAGICK_CODER_STABILITY=PRIMARY
-
-WORKDIR /home/node
 
 COPY --link ./compiled /usr/local/lib/node_modules/n8n
 COPY --link docker/images/n8n/docker-entrypoint.sh /
@@ -113,8 +103,28 @@ RUN set -e; \
     chown -R node:node /home/node; \
     rm -rf /root/.npm /tmp/*
 
+# Flatten the assembled filesystem for Nexus and restore the image config.
+# BuildKit also emits an empty layer for the existing WORKDIR.
+FROM scratch AS runtime
+COPY --from=base / /
+
+ARG RUNTIME_NODE_VERSION
+ARG N8N_VERSION
+ARG N8N_RELEASE_TYPE=dev
+ARG IMAGE_DESCRIPTION="Workflow Automation Tool"
+ENV NODE_VERSION=${RUNTIME_NODE_VERSION} \
+    NPM_CONFIG_UPDATE_NOTIFIER=false \
+    PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    NODE_PATH=/usr/local/lib/node_modules \
+    NODE_ENV=production \
+    N8N_RELEASE_TYPE=${N8N_RELEASE_TYPE} \
+    SHELL=/bin/sh \
+    MAGICK_CODER_STABILITY=PRIMARY
+
+WORKDIR /home/node
 EXPOSE 5678/tcp
 USER node
+# The entrypoint starts n8n without arguments; the base image's CMD is not inherited.
 ENTRYPOINT ["tini", "--", "/docker-entrypoint.sh"]
 
 LABEL org.opencontainers.image.title="n8n" \

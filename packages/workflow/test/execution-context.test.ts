@@ -99,6 +99,7 @@ describe('toErrorWorkflowContext', () => {
 		subWorkflowRedaction: { production: true, manual: true },
 		executedByUserId: 'user-1',
 		usesDynamicCredentials: true,
+		identityIsTriggeringUser: true,
 	};
 
 	it('drops the identity carrier and the secure artifacts', () => {
@@ -119,7 +120,14 @@ describe('toErrorWorkflowContext', () => {
 			subWorkflowRedaction: { production: true, manual: true },
 			executedByUserId: 'user-1',
 			usesDynamicCredentials: true,
+			identityIsTriggeringUser: true,
 		});
+	});
+
+	it('keeps `identityIsTriggeringUser: false` rather than dropping it', () => {
+		const result = toErrorWorkflowContext({ ...fullContext, identityIsTriggeringUser: false });
+
+		expect(result).toHaveProperty('identityIsTriggeringUser', false);
 	});
 
 	it('carries no key that the allow-list does not name', () => {

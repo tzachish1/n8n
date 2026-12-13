@@ -1,5 +1,7 @@
 import type { IAuthenticateGeneric, ICredentialType, INodeProperties } from 'n8n-workflow';
 
+import { azureApimCredentialProperties, azureApprovedModelsProperty } from '../utils/azure-apim';
+
 export class AzureOpenAiApi implements ICredentialType {
 	name = 'azureOpenAiApi';
 
@@ -34,7 +36,7 @@ export class AzureOpenAiApi implements ICredentialType {
 			type: 'string',
 			required: true,
 			default: '',
-			displayOptions: { show: { endpointType: ['classic'] } },
+			displayOptions: { show: { endpointType: ['classic'] }, hide: { useApim: [true] } },
 		},
 		{
 			displayName: 'API Version',
@@ -51,7 +53,7 @@ export class AzureOpenAiApi implements ICredentialType {
 			required: true,
 			default: '',
 			placeholder: 'https://<resource>.services.ai.azure.com/openai/v1',
-			displayOptions: { show: { endpointType: ['foundry'] } },
+			displayOptions: { show: { endpointType: ['foundry'] }, hide: { useApim: [true] } },
 			hint: 'The full Microsoft Foundry OpenAI-compatible base URL.',
 		},
 		{
@@ -59,7 +61,7 @@ export class AzureOpenAiApi implements ICredentialType {
 			name: 'project',
 			type: 'string',
 			default: '',
-			displayOptions: { show: { endpointType: ['foundry'] } },
+			displayOptions: { show: { endpointType: ['foundry'] }, hide: { useApim: [true] } },
 			description:
 				'Optional. The Microsoft Foundry project that owns your deployments. n8n uses it to list the deployments. The project overview page in the Foundry portal shows the name.',
 		},
@@ -69,9 +71,11 @@ export class AzureOpenAiApi implements ICredentialType {
 			type: 'string',
 			default: undefined,
 			placeholder: 'https://<resource>.openai.azure.com',
-			displayOptions: { show: { endpointType: ['classic'] } },
+			displayOptions: { show: { endpointType: ['classic'] }, hide: { useApim: [true] } },
 			hint: 'Optional. Defaults to https://<resourceName>.openai.azure.com.',
 		},
+		...azureApimCredentialProperties(),
+		azureApprovedModelsProperty(),
 	];
 
 	authenticate: IAuthenticateGeneric = {

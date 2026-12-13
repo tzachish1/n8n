@@ -270,6 +270,15 @@ const ExecutionContextSchemaV1 = z.object({
 	 * cannot cover the failed/partial path on its own.
 	 */
 	usesDynamicCredentials: z.boolean().optional(),
+
+	/**
+	 * True when the credential identity of the run is the n8n user who started it
+	 * from the editor (the `manual-execution` identity source). Other identity
+	 * sources, such as an inbound request header, set it to false. The redaction
+	 * layer reveals a manual run to the user who started it only when this is
+	 * true, because only then did the credentials resolve to that user.
+	 */
+	identityIsTriggeringUser: z.boolean().optional(),
 });
 
 export type IExecutionContextV1 = z.output<typeof ExecutionContextSchemaV1>;
@@ -324,6 +333,9 @@ export function toErrorWorkflowContext(
 		}),
 		...(context.usesDynamicCredentials !== undefined && {
 			usesDynamicCredentials: context.usesDynamicCredentials,
+		}),
+		...(context.identityIsTriggeringUser !== undefined && {
+			identityIsTriggeringUser: context.identityIsTriggeringUser,
 		}),
 	};
 }

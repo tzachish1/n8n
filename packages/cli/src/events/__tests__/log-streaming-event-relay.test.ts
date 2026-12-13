@@ -1834,6 +1834,8 @@ describe('LogStreamingEventRelay', () => {
 				workflow,
 				nodeId: 'node2',
 				nodeType: 'n8n-nodes-base.httpRequest',
+				projectId: 'project-1',
+				mode: 'webhook',
 			};
 
 			eventService.emit('node-pre-execute', event);
@@ -1847,6 +1849,8 @@ describe('LogStreamingEventRelay', () => {
 					workflowName: 'Test Workflow with Nodes',
 					nodeType: 'n8n-nodes-base.httpRequest',
 					nodeId: 'node2',
+					projectId: 'project-1',
+					mode: 'webhook',
 				},
 			});
 		});
@@ -1883,6 +1887,8 @@ describe('LogStreamingEventRelay', () => {
 				workflow,
 				nodeId: 'node2',
 				nodeType: 'n8n-nodes-base.httpResponse',
+				projectId: 'project-1',
+				mode: 'webhook',
 			};
 
 			eventService.emit('node-post-execute', event);
@@ -1896,6 +1902,8 @@ describe('LogStreamingEventRelay', () => {
 					workflowName: 'Test Workflow with Completed Node',
 					nodeType: 'n8n-nodes-base.httpResponse',
 					nodeId: 'node2',
+					projectId: 'project-1',
+					mode: 'webhook',
 				},
 			});
 		});
@@ -2481,6 +2489,118 @@ describe('LogStreamingEventRelay', () => {
 		});
 	});
 
+	describe('OIDC Graph token seeding events', () => {
+		it('should log on `oidc-graph-token-captured` event', () => {
+			const event: RelayEventMap['oidc-graph-token-captured'] = {
+				userId: 'user-graph-1',
+				resolverId: 'resolver-a',
+				credentialId: 'cred-99',
+				credentialType: 'microsoftOAuth2Api',
+			};
+
+			eventService.emit('oidc-graph-token-captured', event);
+
+			expect(eventBus.sendAuditEvent).toHaveBeenCalledWith({
+				eventName: 'n8n.audit.user.graph-token.captured',
+				payload: event,
+			});
+		});
+
+		it('should log on `oidc-graph-token-seed-failed` event', () => {
+			const event: RelayEventMap['oidc-graph-token-seed-failed'] = {
+				userId: 'user-graph-2',
+				resolverId: 'resolver-b',
+				credentialId: 'cred-100',
+				errorMessage: 'resolver unreachable',
+			};
+
+			eventService.emit('oidc-graph-token-seed-failed', event);
+
+			expect(eventBus.sendAuditEvent).toHaveBeenCalledWith({
+				eventName: 'n8n.audit.user.graph-token.seed-failed',
+				payload: event,
+			});
+		});
+
+		it('should log on `oidc-graph-token-skipped` event', () => {
+			const event: RelayEventMap['oidc-graph-token-skipped'] = {
+				userId: 'user-graph-3',
+				reason: 'no_refresh_token',
+			};
+
+			eventService.emit('oidc-graph-token-skipped', event);
+
+			expect(eventBus.sendAuditEvent).toHaveBeenCalledWith({
+				eventName: 'n8n.audit.user.graph-token.skipped',
+				payload: event,
+			});
+		});
+
+		it('should log on `oidc-graph-token-lazy-seeded` event', () => {
+			const event: RelayEventMap['oidc-graph-token-lazy-seeded'] = {
+				userId: 'user-graph-4',
+				subject: 'subject-4',
+				resolverId: 'resolver-c',
+				credentialId: 'cred-101',
+				credentialType: 'microsoftOAuth2Api',
+				userProvisioned: true,
+			};
+
+			eventService.emit('oidc-graph-token-lazy-seeded', event);
+
+			expect(eventBus.sendAuditEvent).toHaveBeenCalledWith({
+				eventName: 'n8n.audit.user.graph-token.lazy-seeded',
+				payload: event,
+			});
+		});
+
+		it('should log on `oidc-graph-token-lazy-seed-failed` event', () => {
+			const event: RelayEventMap['oidc-graph-token-lazy-seed-failed'] = {
+				subject: 'subject-5',
+				resolverId: 'resolver-d',
+				credentialId: 'cred-102',
+				errorMessage: 'OBO exchange returned no tokens',
+			};
+
+			eventService.emit('oidc-graph-token-lazy-seed-failed', event);
+
+			expect(eventBus.sendAuditEvent).toHaveBeenCalledWith({
+				eventName: 'n8n.audit.user.graph-token.lazy-seed-failed',
+				payload: event,
+			});
+		});
+
+		it('should log on `oidc-graph-token-lazy-seed-skipped` event', () => {
+			const event: RelayEventMap['oidc-graph-token-lazy-seed-skipped'] = {
+				resolverId: 'resolver-e',
+				credentialId: 'cred-103',
+				reason: 'lazy_seed_resolver_not_opted_in',
+			};
+
+			eventService.emit('oidc-graph-token-lazy-seed-skipped', event);
+
+			expect(eventBus.sendAuditEvent).toHaveBeenCalledWith({
+				eventName: 'n8n.audit.user.graph-token.lazy-seed-skipped',
+				payload: event,
+			});
+		});
+
+		it('should log on `dynamic-credential-fallback-used` event', () => {
+			const event: RelayEventMap['dynamic-credential-fallback-used'] = {
+				credentialId: 'cred-104',
+				resolverId: 'resolver-f',
+				fallbackCredentialId: 'cred-shared',
+			};
+
+			eventService.emit('dynamic-credential-fallback-used', event);
+
+			expect(eventBus.sendAuditEvent).toHaveBeenCalledWith({
+				eventName: 'n8n.audit.dynamic-credential.fallback-used',
+				payload: event,
+			});
+		});
+	});
+
 	describe('community package events', () => {
 		it('should log on `community-package-updated` event', () => {
 			const event: RelayEventMap['community-package-updated'] = {
@@ -2909,6 +3029,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-manual',
 					projectName: 'Manual Project',
 					source: 'user-manual',
+					mode: 'manual',
 				},
 			});
 		});
@@ -2985,6 +3106,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-retry',
 					projectName: 'Retry Project',
 					source: 'user-retry',
+					mode: 'retry',
 				},
 			});
 		});
@@ -3010,6 +3132,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-webhook',
 					projectName: 'Webhook Project',
 					source: 'webhook',
+					mode: 'webhook',
 				},
 			});
 		});
@@ -3035,6 +3158,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-trigger',
 					projectName: 'Trigger Project',
 					source: 'trigger',
+					mode: 'trigger',
 				},
 			});
 		});
@@ -3060,6 +3184,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-error',
 					projectName: 'Error Project',
 					source: 'error',
+					mode: 'error',
 				},
 			});
 		});
@@ -3089,6 +3214,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-cli',
 					projectName: 'CLI Project',
 					source: 'cli',
+					mode: 'cli',
 				},
 			});
 		});
@@ -3118,6 +3244,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-integrated',
 					projectName: 'Integrated Project',
 					source: 'integrated',
+					mode: 'integrated',
 				},
 			});
 		});
@@ -3147,6 +3274,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-evaluation',
 					projectName: 'Evaluation Project',
 					source: 'evaluation',
+					mode: 'internal',
 				},
 			});
 		});
@@ -3176,6 +3304,7 @@ describe('LogStreamingEventRelay', () => {
 					projectId: 'project-chat',
 					projectName: 'Chat Project',
 					source: 'chat',
+					mode: 'manual',
 				},
 			});
 		});

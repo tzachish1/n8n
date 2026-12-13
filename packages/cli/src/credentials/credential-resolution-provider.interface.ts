@@ -25,6 +25,11 @@ export type CredentialResolutionResult = {
 	 * own data.
 	 */
 	resolvedUserId?: string;
+	/**
+	 * Present when the resolved credential data came from a shared fallback
+	 * credential rather than the caller's own dynamic credential entry.
+	 */
+	fallbackCredentialId?: string;
 };
 
 /**

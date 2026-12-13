@@ -9,6 +9,7 @@ import { parse as semverParse } from 'semver';
 import request, { type Response } from 'supertest';
 
 import { N8N_VERSION } from '@/constants';
+import { LogStreamingEventRelay } from '@/events/relays/log-streaming.event-relay';
 
 import { setupTestServer } from './shared/utils';
 
@@ -30,6 +31,8 @@ Object.assign(globalConfig.endpoints.metrics, {
 	includeNodeTypeLabel: false,
 	includeWorkflowIdLabel: false,
 	includeWorkflowNameLabel: false,
+	includeExecutionModeLabel: true,
+	includeProjectIdLabel: true,
 	includeApiPathLabel: true,
 	includeApiMethodLabel: true,
 	includeApiStatusCodeLabel: true,
@@ -293,6 +296,40 @@ describe('PrometheusMetricsService', () => {
 		);
 		expect(lines).toContainEqual(
 			expect.stringContaining('n8n_test_workflow_execution_duration_seconds_count'),
+		);
+	});
+
+	it('exposes the project and mode of the first webhook audit event and its node events', async () => {
+		Container.get(LogStreamingEventRelay).init();
+		const workflow = { id: 'wf-webhook', name: 'Webhook' } as IWorkflowBase;
+		const executionId = 'exec-webhook';
+		const projectId = 'proj-webhook';
+
+		eventService.emit('workflow-executed', {
+			workflowId: workflow.id,
+			workflowName: workflow.name,
+			executionId,
+			projectId,
+			projectName: 'Webhook project',
+			source: 'webhook',
+		});
+		const firstScrape = await agent.get('/metrics');
+		expect(firstScrape.status).toBe(200);
+		expect(toLines(firstScrape)).toContain(
+			'n8n_test_audit_workflow_executed_total{execution_mode="webhook",project_id="proj-webhook"} 1',
+		);
+
+		const node = { workflow, executionId, nodeName: 'Webhook', mode: 'webhook' } as const;
+		eventService.emit('node-pre-execute', { ...node, projectId });
+		eventService.emit('node-post-execute', node);
+
+		const nextScrape = await agent.get('/metrics');
+		expect(nextScrape.status).toBe(200);
+		expect(toLines(nextScrape)).toEqual(
+			expect.arrayContaining([
+				'n8n_test_node_started_total{execution_mode="webhook",project_id="proj-webhook"} 1',
+				'n8n_test_node_finished_total{execution_mode="webhook",project_id="proj-webhook"} 1',
+			]),
 		);
 	});
 

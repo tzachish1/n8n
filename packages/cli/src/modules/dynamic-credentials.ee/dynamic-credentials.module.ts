@@ -1,4 +1,4 @@
-import { isEnvFeatureEnabled } from '@n8n/backend-common';
+import { isEnvFeatureEnabled, LicenseState, Logger } from '@n8n/backend-common';
 import { LICENSE_FEATURES } from '@n8n/constants';
 import type { ModuleInterface } from '@n8n/decorators';
 import { BackendModule, OnShutdown } from '@n8n/decorators';
@@ -23,6 +23,7 @@ export class DynamicCredentialsModule implements ModuleInterface {
 		await import('./credential-resolvers/n8n-credential-resolver.js');
 		if (isExternalResolversEnabled()) {
 			await import('./credential-resolvers.controller.js');
+			await import('./credential-seed.controller.js');
 			await import('./context-establishment-hooks/index.js');
 			await import('./credential-resolvers/oauth-credential-resolver.js');
 			await import('./credential-resolvers/slack-credential-resolver.js');
@@ -48,6 +49,24 @@ export class DynamicCredentialsModule implements ModuleInterface {
 		const dynamicCredentialStorageService = Container.get(DynamicCredentialStorageService);
 		credentialsProxy.setResolverProvider(dynamicCredentialService);
 		credentialsProxy.setStorageProvider(dynamicCredentialStorageService);
+
+		// Register the OIDC webhook lazy-seed provider in every execution-capable
+		// process (main and queue-mode workers) without mounting login routes on workers.
+		if (isExternalResolversEnabled() && Container.get(LicenseState).isOidcLicensed()) {
+			try {
+				const { OidcService } = await import('../sso-oidc/oidc.service.ee.js');
+				await Container.get(OidcService).initForSeeder();
+				const { OidcWebhookSeederService } = await import(
+					'../sso-oidc/services/oidc-webhook-seeder.service.js'
+				);
+				dynamicCredentialService.setLazySeedProvider(Container.get(OidcWebhookSeederService));
+			} catch (error) {
+				Container.get(Logger).warn(
+					'OIDC lazy-seed: failed to register the webhook seeder; resolver misses surface unchanged',
+					{ error: error instanceof Error ? error.message : String(error) },
+				);
+			}
+		}
 
 		// Register the per-user connection status provider so the credentials
 		// service can populate `connectedByMe` on responses.

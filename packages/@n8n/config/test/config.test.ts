@@ -280,6 +280,8 @@ describe('GlobalConfig', () => {
 				prefix: 'n8n_',
 				includeWorkflowIdLabel: false,
 				includeWorkflowNameLabel: false,
+				includeExecutionModeLabel: false,
+				includeProjectIdLabel: false,
 				includeDefaultMetrics: true,
 				includeMessageEventBusMetrics: false,
 				includeNodeTypeLabel: false,
@@ -677,6 +679,12 @@ describe('GlobalConfig', () => {
 			},
 			oidc: {
 				loginEnabled: false,
+				graphScopes: '',
+				graphAutoSeedEnabled: false,
+				graphSeedFailOpen: true,
+				graphLazySeedEnabled: false,
+				graphLazySeedProvisionUser: true,
+				graphLazySeedNegativeCacheTtlMs: 60_000,
 			},
 			ldap: {
 				loginEnabled: false,
@@ -686,7 +694,7 @@ describe('GlobalConfig', () => {
 				scopesProvisionInstanceRole: false,
 				scopesProvisionProjectRoles: false,
 				scopesName: 'n8n',
-				scopesInstanceRoleClaimName: 'n8n_instance_role',
+				scopesInstanceRoleClaimName: 'roles',
 				scopesProjectsRolesClaimName: 'n8n_projects',
 				scopesUseExpressionMapping: false,
 			},
@@ -815,6 +823,18 @@ describe('GlobalConfig', () => {
 		expect(defaultConfig).toMatchObject(config);
 		expect(config).toMatchObject(defaultConfig);
 		expect(readFileSyncMock).not.toHaveBeenCalled();
+	});
+
+	it('should enable the Prometheus execution mode and project ID labels from the environment', () => {
+		process.env = {
+			N8N_METRICS_INCLUDE_EXECUTION_MODE_LABEL: 'true',
+			N8N_METRICS_INCLUDE_PROJECT_ID_LABEL: 'true',
+		};
+
+		expect(Container.get(GlobalConfig).endpoints.metrics).toMatchObject({
+			includeExecutionModeLabel: true,
+			includeProjectIdLabel: true,
+		});
 	});
 
 	it('should parse N8N_AGENTS_TRACING_ENABLED from env variables', () => {

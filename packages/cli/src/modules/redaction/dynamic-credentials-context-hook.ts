@@ -11,6 +11,9 @@ import type { PlaintextExecutionContext } from 'n8n-workflow';
 
 import { ExecutingUserIdentifierProxy } from '@n8n/backend-services';
 
+/** The identity source of a run started from the editor. */
+const MANUAL_EXECUTION_SOURCE = 'manual-execution';
+
 @ContextEstablishmentHook({
 	alwaysExecute: true,
 	// Re-run for sub-workflows so a child that references a private credential
@@ -45,6 +48,8 @@ export class DynamicCredentialsContextHook implements IContextEstablishmentHook 
 	 *   uses — so the redaction owner cannot drift from the resolved user. Grants
 	 *   that user access to their own run. One place covers every identity path
 	 *   (manual, chat, MCP, webhook, form) because they all carry the identity.
+	 * - `identityIsTriggeringUser`: true when the identity is the editor session of
+	 *   the user who started the run, so a manual run resolves credentials as them.
 	 *
 	 * Not gated by the data-redaction license: private-credential redaction is
 	 * unconditional, unlike the policy-driven redaction snapshot.
@@ -79,6 +84,10 @@ export class DynamicCredentialsContextHook implements IContextEstablishmentHook 
 		if (credentials) {
 			const executedByUserId = await this.executingUserIdentifierProxy.identify(credentials);
 			if (executedByUserId) contextUpdate.executedByUserId = executedByUserId;
+			// Only the editor carrier holds the session of the user who started the run.
+			if (credentials.metadata?.source === MANUAL_EXECUTION_SOURCE) {
+				contextUpdate.identityIsTriggeringUser = true;
+			}
 		}
 
 		return { contextUpdate };

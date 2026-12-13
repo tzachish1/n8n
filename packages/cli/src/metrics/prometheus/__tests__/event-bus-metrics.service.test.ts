@@ -37,6 +37,8 @@ describe('PrometheusEventBusMetricsService', () => {
 			includeWorkflowIdLabel: false,
 			includeWorkflowNameLabel: false,
 			includeNodeTypeLabel: false,
+			includeExecutionModeLabel: false,
+			includeProjectIdLabel: false,
 		});
 		service = new PrometheusEventBusMetricsService(eventBus, config);
 		mockCounterInc = vi.fn();
@@ -237,6 +239,8 @@ describe('PrometheusEventBusMetricsService', () => {
 			config.includeWorkflowIdLabel = true;
 			config.includeWorkflowNameLabel = true;
 			config.includeNodeTypeLabel = true;
+			config.includeExecutionModeLabel = true;
+			config.includeProjectIdLabel = true;
 			service.init();
 
 			const handler = getEventBusHandler();
@@ -247,17 +251,25 @@ describe('PrometheusEventBusMetricsService', () => {
 					workflowId: 'wf_123',
 					workflowName: 'Fake Workflow Name',
 					nodeType: 'n8n-nodes-base.if',
+					mode: 'manual',
+					projectId: 'proj-abc',
 				},
 			});
 
 			expect(promClient.Counter).toHaveBeenCalledWith({
 				name: 'n8n_node_execution_started_total',
 				help: 'Total number of n8n.node.execution.started events.',
-				labelNames: ['workflow_id', 'workflow_name', 'node_type'],
+				labelNames: ['workflow_id', 'workflow_name', 'execution_mode', 'project_id', 'node_type'],
 			});
 
 			expect(mockCounterInc).toHaveBeenCalledWith(
-				{ workflow_id: 'wf_123', workflow_name: 'Fake Workflow Name', node_type: 'base_if' },
+				{
+					workflow_id: 'wf_123',
+					workflow_name: 'Fake Workflow Name',
+					execution_mode: 'manual',
+					project_id: 'proj-abc',
+					node_type: 'base_if',
+				},
 				1,
 			);
 		});
@@ -366,5 +378,57 @@ describe('PrometheusEventBusMetricsService', () => {
 				expect.objectContaining({ name: 'custom_workflow_execution_finished_total' }),
 			);
 		});
+
+		it('includes both labels on the executed audit event but not on other workflow audit events', () => {
+			config.includeWorkflowIdLabel = true;
+			config.includeExecutionModeLabel = true;
+			config.includeProjectIdLabel = true;
+			service.init();
+
+			const handler = getEventBusHandler();
+			const payload = { workflowId: 'wf_123', mode: 'webhook', projectId: 'proj-abc' };
+			handler({
+				__type: EventMessageTypeNames.audit,
+				eventName: 'n8n.audit.workflow.executed',
+				payload,
+			});
+			handler({
+				__type: EventMessageTypeNames.audit,
+				eventName: 'n8n.audit.workflow.updated',
+				payload,
+			});
+
+			expect(promClient.Counter).toHaveBeenCalledWith({
+				name: 'n8n_audit_workflow_executed_total',
+				help: 'Total number of n8n.audit.workflow.executed events.',
+				labelNames: ['workflow_id', 'execution_mode', 'project_id'],
+			});
+			expect(mockCounterInc).toHaveBeenNthCalledWith(
+				1,
+				{ workflow_id: 'wf_123', execution_mode: 'webhook', project_id: 'proj-abc' },
+				1,
+			);
+			expect(mockCounterInc).toHaveBeenNthCalledWith(2, { workflow_id: 'wf_123' }, 1);
+		});
+
+		it.each([
+			{ modeLabel: true, projectLabel: false, labels: { execution_mode: 'trigger' } },
+			{ modeLabel: false, projectLabel: true, labels: { project_id: 'unknown' } },
+		])(
+			'allows the two workflow labels to be enabled independently ($labels)',
+			({ modeLabel, projectLabel, labels }) => {
+				config.includeExecutionModeLabel = modeLabel;
+				config.includeProjectIdLabel = projectLabel;
+				service.init();
+
+				getEventBusHandler()({
+					__type: EventMessageTypeNames.workflow,
+					eventName: 'n8n.workflow.success',
+					payload: { workflowId: 'wf_123', mode: 'trigger', projectId: '' },
+				});
+
+				expect(mockCounterInc).toHaveBeenCalledWith(labels, 1);
+			},
+		);
 	});
 });

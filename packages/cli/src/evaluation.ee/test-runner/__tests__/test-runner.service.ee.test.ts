@@ -860,6 +860,8 @@ describe('TestRunnerService', () => {
 			expect(runCallArg).toEqual(
 				expect.objectContaining({
 					executionMode: 'evaluation',
+					projectId: 'project-1',
+					projectName: 'Test Project',
 					pinData: {
 						[triggerNodeName]: [testCase],
 					},

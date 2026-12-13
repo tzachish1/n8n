@@ -86,6 +86,8 @@ describe('ExecutionRedactionService', () => {
 			withDynamicCredentials?: boolean;
 			usesDynamicCredentials?: boolean;
 			executedByUserId?: string | null;
+			manualUserId?: string;
+			identityIsTriggeringUser?: boolean;
 			subWorkflowRedaction?: { production: boolean; manual: boolean };
 			nodes?: INode[];
 		} = {},
@@ -100,6 +102,8 @@ describe('ExecutionRedactionService', () => {
 			withDynamicCredentials = false,
 			usesDynamicCredentials = false,
 			executedByUserId = null,
+			manualUserId,
+			identityIsTriggeringUser,
 			subWorkflowRedaction,
 			nodes = [],
 		} = overrides;
@@ -159,6 +163,18 @@ describe('ExecutionRedactionService', () => {
 			};
 		}
 
+		// Stamp the identity flag, mirroring what `DynamicCredentialsContextHook` does for a
+		// run whose credential identity is the editor session of the user who started it.
+		if (identityIsTriggeringUser !== undefined) {
+			executionData.runtimeData = {
+				version: 1 as const,
+				establishedAt: Date.now(),
+				source: mode,
+				...executionData.runtimeData,
+				identityIsTriggeringUser,
+			};
+		}
+
 		// Stamp the channels a sub-workflow reported, mirroring what
 		// `BaseExecuteContext.executeWorkflow` does when a sub-workflow returns.
 		if (subWorkflowRedaction) {
@@ -185,6 +201,7 @@ describe('ExecutionRedactionService', () => {
 				version: 1,
 				resultData: { runData },
 				executionData,
+				...(manualUserId !== undefined ? { manualData: { userId: manualUserId } } : {}),
 			},
 			workflowData: {
 				settings: workflowSettingsPolicy ? { redactionPolicy: workflowSettingsPolicy } : {},
@@ -1149,6 +1166,184 @@ describe('ExecutionRedactionService', () => {
 			await service.processExecution(execution, { user: mockUser });
 
 			expect(execution.data.executionData?.runtimeData?.credentials).toBeUndefined();
+		});
+	});
+
+	describe('dynamic credentials manual trigger access', () => {
+		it('skips force redaction when the requester triggered the manual run', async () => {
+			const execution = makeExecution({
+				policy: 'none',
+				mode: 'manual',
+				withDynamicCredentials: true,
+				manualUserId: mockUser.id,
+				identityIsTriggeringUser: true,
+			});
+
+			await service.processExecution(execution, { user: mockUser });
+
+			expect(fullItemRedactionStrategy.apply).not.toHaveBeenCalled();
+		});
+
+		it('lets the manual trigger reveal without the execution:reveal scope', async () => {
+			const execution = makeExecution({
+				policy: 'all',
+				mode: 'manual',
+				withDynamicCredentials: true,
+				manualUserId: mockUser.id,
+				identityIsTriggeringUser: true,
+			});
+
+			await expect(
+				service.processExecution(execution, { user: mockUser, redactExecutionData: false }),
+			).resolves.toBeDefined();
+			expect(eventService.emit).not.toHaveBeenCalledWith(
+				'execution-data-reveal-failure',
+				expect.anything(),
+			);
+		});
+
+		it('still force-redacts when a different user triggered the manual run', async () => {
+			const execution = makeExecution({
+				policy: 'none',
+				mode: 'manual',
+				withDynamicCredentials: true,
+				manualUserId: 'another-user-id',
+			});
+
+			await service.processExecution(execution, { user: mockUser });
+
+			expect(fullItemRedactionStrategy.apply).toHaveBeenCalledTimes(1);
+		});
+
+		it('rejects reveal for a different manual trigger even with execution:reveal scope', async () => {
+			workflowFinderService.findWorkflowIdsWithScopeForUser.mockResolvedValue(
+				new Set(['workflow-123']),
+			);
+			const execution = makeExecution({
+				policy: 'none',
+				mode: 'manual',
+				withDynamicCredentials: true,
+				manualUserId: 'another-user-id',
+			});
+
+			await expect(
+				service.processExecution(execution, { user: mockUser, redactExecutionData: false }),
+			).rejects.toThrow(ForbiddenError);
+		});
+
+		it('does not apply to non-manual executions', async () => {
+			const execution = makeExecution({
+				policy: 'none',
+				mode: 'webhook',
+				withDynamicCredentials: true,
+				manualUserId: mockUser.id,
+				identityIsTriggeringUser: true,
+			});
+
+			await service.processExecution(execution, { user: mockUser });
+
+			expect(fullItemRedactionStrategy.apply).toHaveBeenCalledTimes(1);
+		});
+
+		it('should keep test webhook executions redacted for the listening user when the identity comes from the inbound request', async () => {
+			const execution = makeExecution({
+				policy: 'none',
+				mode: 'manual',
+				withDynamicCredentials: true,
+				manualUserId: mockUser.id,
+				identityIsTriggeringUser: false,
+			});
+
+			await service.processExecution(execution, { user: mockUser });
+
+			expect(fullItemRedactionStrategy.apply).toHaveBeenCalledTimes(1);
+			await expect(
+				service.processExecution(
+					makeExecution({
+						policy: 'none',
+						mode: 'manual',
+						withDynamicCredentials: true,
+						manualUserId: mockUser.id,
+						identityIsTriggeringUser: false,
+					}),
+					{ user: mockUser, redactExecutionData: false },
+				),
+			).rejects.toThrow(ForbiddenError);
+		});
+
+		it('should keep manual executions without an identity flag redacted for the starting user', async () => {
+			const execution = makeExecution({
+				policy: 'none',
+				mode: 'manual',
+				withDynamicCredentials: true,
+				manualUserId: mockUser.id,
+			});
+
+			await service.processExecution(execution, { user: mockUser });
+
+			expect(fullItemRedactionStrategy.apply).toHaveBeenCalledTimes(1);
+		});
+
+		it('should not reveal manual executions to the starting user when credentials resolved to a different user', async () => {
+			const execution = makeExecution({
+				policy: 'none',
+				mode: 'manual',
+				withDynamicCredentials: true,
+				manualUserId: mockUser.id,
+				identityIsTriggeringUser: true,
+				executedByUserId: 'another-user-id',
+			});
+
+			await service.processExecution(execution, { user: mockUser });
+
+			expect(fullItemRedactionStrategy.apply).toHaveBeenCalledTimes(1);
+			const [, context] = fullItemRedactionStrategy.apply.mock.calls[0];
+			expect(context.userCanReveal).toBe(false);
+		});
+
+		it('does not grant reveal on executions without dynamic credentials', async () => {
+			const execution = makeExecution({
+				policy: 'all',
+				mode: 'manual',
+				manualUserId: mockUser.id,
+			});
+
+			await expect(
+				service.processExecution(execution, { user: mockUser, redactExecutionData: false }),
+			).rejects.toThrow(ScopeForbiddenError);
+		});
+
+		describe('when the viewer cannot use a referenced credential', () => {
+			beforeEach(() => {
+				credentialsPermissionChecker.resolveInaccessibleCredentialIdsForUser.mockResolvedValue([
+					'cred-1',
+				]);
+			});
+
+			const ownManualRun = () =>
+				makeExecution({
+					policy: 'none',
+					mode: 'manual',
+					withDynamicCredentials: true,
+					manualUserId: mockUser.id,
+					identityIsTriggeringUser: true,
+					nodes: [nodeWithCredential('cred-1')],
+				});
+
+			it('still redacts the manual trigger', async () => {
+				await service.processExecution(ownManualRun(), { user: mockUser });
+
+				expect(fullItemRedactionStrategy.apply).toHaveBeenCalledTimes(1);
+				const [, context] = fullItemRedactionStrategy.apply.mock.calls[0];
+				expect(context.enforceCredentialUsabilityRedaction).toBe(true);
+				expect(context.userCanReveal).toBe(false);
+			});
+
+			it('rejects reveal for the manual trigger', async () => {
+				await expect(
+					service.processExecution(ownManualRun(), { user: mockUser, redactExecutionData: false }),
+				).rejects.toThrow(ForbiddenError);
+			});
 		});
 	});
 

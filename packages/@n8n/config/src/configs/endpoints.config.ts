@@ -85,6 +85,14 @@ export class PrometheusMetricsConfig {
 	@Env('N8N_METRICS_INCLUDE_WORKFLOW_NAME_LABEL')
 	includeWorkflowNameLabel: boolean = false;
 
+	/** Whether to include the execution mode on workflow and node event metrics. */
+	@Env('N8N_METRICS_INCLUDE_EXECUTION_MODE_LABEL')
+	includeExecutionModeLabel: boolean = false;
+
+	/** Whether to include the project ID on workflow and node event metrics. */
+	@Env('N8N_METRICS_INCLUDE_PROJECT_ID_LABEL')
+	includeProjectIdLabel: boolean = false;
+
 	/** Whether to include a histogram metric for workflow execution duration. */
 	@Env('N8N_METRICS_INCLUDE_WORKFLOW_EXECUTION_DURATION')
 	includeWorkflowExecutionDuration: boolean = true;

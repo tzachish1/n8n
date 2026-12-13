@@ -439,18 +439,20 @@ export class ExecutionService {
 			}
 		}
 
-		const retriedExecutionId = await this.workflowRunner.run(data);
+		const { projectId, projectName } = await getWorkflowProjectDetailsSafe(
+			this.ownershipService,
+			execution.workflowId,
+		);
+		const retriedExecutionId = await this.workflowRunner.run({
+			...data,
+			...(projectId ? { projectId, projectName } : {}),
+		});
 
 		const executionData = await this.activeExecutions.getPostExecutePromise(retriedExecutionId);
 
 		if (!executionData) {
 			throw new UnexpectedError('The retry did not start for an unknown reason.');
 		}
-
-		const { projectId, projectName } = await getWorkflowProjectDetailsSafe(
-			this.ownershipService,
-			execution.workflowId,
-		);
 
 		this.eventService.emit('workflow-executed', {
 			user: toUserLike(user),

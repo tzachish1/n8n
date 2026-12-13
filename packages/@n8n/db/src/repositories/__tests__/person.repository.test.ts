@@ -1,12 +1,15 @@
 import { Container } from '@n8n/di';
 import type { EntityManager } from '@n8n/typeorm';
-import { In, IsNull, Not, QueryFailedError } from '@n8n/typeorm';
+import { DataSource, In, IsNull, Not, QueryFailedError } from '@n8n/typeorm';
 import { mock } from 'vitest-mock-extended';
 
 import { GLOBAL_OWNER_ROLE } from '../../constants';
-import { Person } from '../../entities';
+import { AuthIdentity, Person, type Project } from '../../entities';
+import type { TransactionRunner } from '../../services/transaction';
+import { TypeOrmTransaction } from '../../services/typeorm-transaction';
 import { mockEntityManager } from '../../utils/test-utils/mock-entity-manager';
 import { PersonRepository } from '../person.repository';
+import type { UserRepository } from '../user.repository';
 
 describe('PersonRepository', () => {
 	const entityManager = mockEntityManager(Person);
@@ -144,6 +147,40 @@ describe('PersonRepository', () => {
 				{ id: 'id-1' },
 				{ mfaEnabled: false, mfaSecret: null, mfaRecoveryCodes: [] },
 			);
+		});
+
+		it('creates a person with their project and an auth identity in one transaction', async () => {
+			const trx = mock<EntityManager>();
+			const transactionRunner = mock<TransactionRunner>();
+			transactionRunner.run.mockImplementation(
+				async (ctx, fn) => await fn({ ...ctx, trx: new TypeOrmTransaction(trx) }),
+			);
+			const personRepository = new PersonRepository(
+				Container.get(DataSource),
+				transactionRunner,
+				mock<UserRepository>(),
+			);
+			const person = Object.assign(new Person(), { id: 'person-1' });
+			const createPerson = vi
+				.spyOn(personRepository, 'createPersonWithProject')
+				.mockResolvedValue({ user: person, project: mock<Project>() });
+			const identity = new AuthIdentity();
+			trx.create.mockReturnValue(identity as never);
+
+			const result = await personRepository.createPersonWithProjectAndAuthIdentity(
+				{ email: 'a@b.c' },
+				{ providerId: 'sub-1', providerType: 'oidc' },
+			);
+
+			expect(result).toBe(person);
+			expect(transactionRunner.run).toHaveBeenCalledWith({}, expect.any(Function));
+			expect(createPerson).toHaveBeenCalledWith({ email: 'a@b.c' }, trx);
+			expect(trx.create).toHaveBeenCalledWith(AuthIdentity, {
+				providerId: 'sub-1',
+				providerType: 'oidc',
+				userId: 'person-1',
+			});
+			expect(trx.save).toHaveBeenCalledWith(identity);
 		});
 	});
 

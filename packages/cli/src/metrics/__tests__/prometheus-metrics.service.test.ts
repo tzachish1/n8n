@@ -29,6 +29,7 @@ import type { PrometheusSsrfMetricsService } from '../prometheus/ssrf-metrics.se
 import type { PrometheusExecutionLedgerMetricsService } from '../prometheus/execution-ledger-metrics.service';
 import type { PrometheusExecutionLimitsMetricsService } from '../prometheus/execution-limits-metrics.service';
 import type { PrometheusMemoryGuardMetricsService } from '../prometheus/memory-guard-metrics.service';
+import type { PrometheusOidcLazySeedMetricsService } from '../prometheus/oidc-lazy-seed-metrics.service';
 import type { PrometheusSystemTaskMetricsService } from '../prometheus/system-task-metrics.service';
 import type { PrometheusTokenExchangeMetricsService } from '../prometheus/token-exchange-metrics.service';
 import type { PrometheusVersionMetricsService } from '../prometheus/version-metrics.service';
@@ -57,6 +58,7 @@ describe('PrometheusMetricsService', () => {
 	let version: Mocked<PrometheusVersionMetricsService>;
 	let defaultMetrics: Mocked<PrometheusDefaultMetricsService>;
 	let tokenExchange: Mocked<PrometheusTokenExchangeMetricsService>;
+	let oidcLazySeed: Mocked<PrometheusOidcLazySeedMetricsService>;
 	let ssrf: Mocked<PrometheusSsrfMetricsService>;
 	let dnsCache: Mocked<PrometheusDnsCacheMetricsService>;
 	let encryption: Mocked<PrometheusEncryptionMetricsService>;
@@ -93,6 +95,7 @@ describe('PrometheusMetricsService', () => {
 			version,
 			defaultMetrics,
 			tokenExchange,
+			oidcLazySeed,
 			ssrf,
 			dnsCache,
 			webhook,
@@ -136,6 +139,7 @@ describe('PrometheusMetricsService', () => {
 		version = mock<PrometheusVersionMetricsService>({ enabled: true });
 		defaultMetrics = mock<PrometheusDefaultMetricsService>({ enabled: true });
 		tokenExchange = mock<PrometheusTokenExchangeMetricsService>({ enabled: true });
+		oidcLazySeed = mock<PrometheusOidcLazySeedMetricsService>({ enabled: true });
 		ssrf = mock<PrometheusSsrfMetricsService>({ enabled: true });
 		dnsCache = mock<PrometheusDnsCacheMetricsService>({ enabled: true });
 		webhook = mock<PrometheusWebhookAndFormMetricsService>({ enabled: true });
@@ -177,6 +181,7 @@ describe('PrometheusMetricsService', () => {
 			expect(version.init).toHaveBeenCalledWith(app);
 			expect(defaultMetrics.init).toHaveBeenCalledWith(app);
 			expect(tokenExchange.init).toHaveBeenCalledWith(app);
+			expect(oidcLazySeed.init).toHaveBeenCalledWith(app);
 			expect(ssrf.init).toHaveBeenCalledWith(app);
 			expect(dnsCache.init).toHaveBeenCalledWith(app);
 			expect(webhook.init).toHaveBeenCalledWith(app);

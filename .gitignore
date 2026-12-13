@@ -103,3 +103,18 @@ packages/@n8n/db/src/migrations/sqlite/index.ts
 packages/@n8n/db/src/migrations/postgresdb/index.ts
 # Files that local dev tools generate, such as `pnpm telemetry:sink`
 .output/
+
+# Local build / docker experiment logs
+# Broad catch-all for build, docker, lint and typecheck logs.
+*.log
+*.logtail
+
+# Personal Cursor IDE scope (local only).
+/.cursorignore
+
+# Project-local pnpm content-addressable store (build artefact).
+/.pnpm-store/
+
+# Local smoke scripts and DB backups (never commit)
+/test-akeyless-live.ts
+/backups/

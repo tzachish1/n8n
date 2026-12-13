@@ -74,7 +74,7 @@ Auto-generated from the SQLite migrations in @n8n/db. Do not edit by hand.
 | [data_table_column](data_table_column.md) | 7 |  | table |
 | [deployment_key](deployment_key.md) | 7 |  | table |
 | [dynamic_credential_entry](dynamic_credential_entry.md) | 6 |  | table |
-| [dynamic_credential_resolver](dynamic_credential_resolver.md) | 6 |  | table |
+| [dynamic_credential_resolver](dynamic_credential_resolver.md) | 7 |  | table |
 | [dynamic_credential_user_entry](dynamic_credential_user_entry.md) | 6 |  | table |
 | [evaluation_collection](evaluation_collection.md) | 9 |  | table |
 | [evaluation_config](evaluation_config.md) | 12 |  | table |
@@ -1245,6 +1245,7 @@ erDiagram
   datetime_3_ createdAt
   varchar_16_ id PK
   varchar_128_ name
+  VARCHAR_64_ oidcSeedSource
   varchar_128_ type
   datetime_3_ updatedAt
 }

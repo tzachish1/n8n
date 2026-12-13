@@ -18,6 +18,15 @@ export const OAuth2OptionsSchema = z.object({
 		.trim()
 		.optional()
 		.transform((value) => (value === '' ? undefined : value)),
+	/**
+	 * Static credential whose data is served when the per-user lookup misses (e.g. machine
+	 * webhooks without a user token). Blank means strict per-user resolution.
+	 */
+	fallbackCredentialId: z
+		.string()
+		.trim()
+		.optional()
+		.transform((value) => (value === '' ? undefined : value)),
 });
 
 export type OAuth2Options = z.infer<typeof OAuth2OptionsSchema>;

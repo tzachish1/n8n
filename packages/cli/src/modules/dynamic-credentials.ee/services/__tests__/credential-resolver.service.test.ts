@@ -1,5 +1,11 @@
 import type { Logger } from '@n8n/backend-common';
-import { GLOBAL_OWNER_ROLE, type User, type WorkflowRepository } from '@n8n/db';
+import type { CredentialsFinderService } from '@n8n/backend-services';
+import {
+	type CredentialsEntity,
+	GLOBAL_OWNER_ROLE,
+	type User,
+	type WorkflowRepository,
+} from '@n8n/db';
 import {
 	CredentialResolverValidationError,
 	type CredentialResolverConfiguration,
@@ -8,8 +14,9 @@ import {
 import { Not, type UpdateResult } from '@n8n/typeorm';
 import type { Cipher } from 'n8n-core';
 import { CREDENTIAL_BLANKING_VALUE } from 'n8n-workflow';
-import { UnexpectedError } from '@n8n/errors';
+import { BadRequestError, UnexpectedError } from '@n8n/errors';
 import type { Mocked } from 'vitest';
+import { mock, type MockProxy } from 'vitest-mock-extended';
 
 import type { ActiveWorkflowManager } from '@/active-workflow-manager';
 
@@ -20,6 +27,7 @@ import { DynamicCredentialResolverNotFoundError } from '../../errors/credential-
 import { SystemResolverModificationError } from '../../errors/system-resolver-modification.error';
 import type { DynamicCredentialResolverRegistry } from '../credential-resolver-registry.service';
 import { DynamicCredentialResolverService } from '../credential-resolver.service';
+import type { DynamicCredentialService } from '../dynamic-credential.service';
 import type { ResolverConfigExpressionService } from '../resolver-config-expression.service';
 
 describe('DynamicCredentialResolverService', () => {
@@ -31,6 +39,8 @@ describe('DynamicCredentialResolverService', () => {
 	let mockExpressionService: Mocked<ResolverConfigExpressionService>;
 	let mockWorkflowRepository: Mocked<WorkflowRepository>;
 	let mockActiveWorkflowManager: Mocked<ActiveWorkflowManager>;
+	let mockDynamicCredentialService: Mocked<DynamicCredentialService>;
+	let mockCredentialsFinderService: MockProxy<CredentialsFinderService>;
 
 	const mockResolverImplementation = {
 		metadata: {
@@ -115,6 +125,12 @@ describe('DynamicCredentialResolverService', () => {
 			add: vi.fn().mockResolvedValue(undefined),
 		} as unknown as Mocked<ActiveWorkflowManager>;
 
+		mockDynamicCredentialService = {
+			invalidateResolverEntityCache: vi.fn(),
+		} as unknown as Mocked<DynamicCredentialService>;
+
+		mockCredentialsFinderService = mock<CredentialsFinderService>();
+
 		service = new DynamicCredentialResolverService(
 			mockLogger,
 			mockRepository,
@@ -123,6 +139,8 @@ describe('DynamicCredentialResolverService', () => {
 			mockExpressionService,
 			mockWorkflowRepository,
 			mockActiveWorkflowManager,
+			mockDynamicCredentialService,
+			mockCredentialsFinderService,
 		);
 	});
 
@@ -153,12 +171,41 @@ describe('DynamicCredentialResolverService', () => {
 				name: 'Test Resolver',
 				type: 'test.resolver',
 				config: 'encrypted-config-data',
+				oidcSeedSource: null,
 			});
 			expect(mockRepository.save).toHaveBeenCalledWith(savedEntity);
 			expect(mockLogger.debug).toHaveBeenCalledWith(
 				expect.stringContaining('Created credential resolver'),
 			);
 			expect(result).toBeDefined();
+		});
+
+		it('should persist oidcSeedSource when provided', async () => {
+			const config: CredentialResolverConfiguration = { prefix: 'test-prefix' };
+			const savedEntity = createMockEntity({ oidcSeedSource: 'oidc' });
+			const mockUser = createMockUser();
+
+			mockRegistry.getResolverByTypename.mockReturnValue(mockResolverImplementation);
+			mockResolverImplementation.validateOptions.mockResolvedValue(undefined);
+			mockCipher.encryptV2.mockResolvedValue('encrypted-config-data');
+			mockRepository.create.mockReturnValue(savedEntity);
+			mockRepository.save.mockResolvedValue(savedEntity);
+			mockCipher.decryptV2.mockResolvedValue(JSON.stringify(config));
+
+			await service.create({
+				name: 'Test Resolver',
+				type: 'test.resolver',
+				config,
+				oidcSeedSource: 'oidc',
+				user: mockUser,
+			});
+
+			expect(mockRepository.create).toHaveBeenCalledWith({
+				name: 'Test Resolver',
+				type: 'test.resolver',
+				config: 'encrypted-config-data',
+				oidcSeedSource: 'oidc',
+			});
 		});
 
 		it('should throw CredentialResolverValidationError for unknown resolver type', async () => {
@@ -198,6 +245,102 @@ describe('DynamicCredentialResolverService', () => {
 
 			expect(mockRepository.create).not.toHaveBeenCalled();
 			expect(mockRepository.save).not.toHaveBeenCalled();
+		});
+	});
+
+	describe('fallback credential check', () => {
+		const configWithFallback: CredentialResolverConfiguration = {
+			prefix: 'test-prefix',
+			fallbackCredentialId: ' fallback-cred ',
+		};
+
+		beforeEach(() => {
+			mockRegistry.getResolverByTypename.mockReturnValue(mockResolverImplementation);
+			mockResolverImplementation.validateOptions.mockResolvedValue(undefined);
+			mockCipher.encryptV2.mockResolvedValue('encrypted-config-data');
+			mockCipher.decryptV2.mockResolvedValue(JSON.stringify(configWithFallback));
+			mockRepository.create.mockReturnValue(createMockEntity());
+			mockRepository.save.mockResolvedValue(createMockEntity());
+			mockRepository.findOneBy.mockResolvedValue(createMockEntity());
+		});
+
+		it('should check on create that the user can read the fallback credential', async () => {
+			const mockUser = createMockUser();
+			mockCredentialsFinderService.findCredentialForUser.mockResolvedValue(
+				mock<CredentialsEntity>({ id: 'fallback-cred' }),
+			);
+
+			await service.create({
+				name: 'Test Resolver',
+				type: 'test.resolver',
+				config: configWithFallback,
+				user: mockUser,
+			});
+
+			expect(mockCredentialsFinderService.findCredentialForUser).toHaveBeenCalledWith(
+				'fallback-cred',
+				mockUser,
+				['credential:read'],
+			);
+			expect(mockRepository.save).toHaveBeenCalled();
+		});
+
+		it.each(['create', 'update'] as const)(
+			'should refuse on %s a fallback credential the user cannot read',
+			async (operation) => {
+				const mockUser = createMockUser();
+				mockCredentialsFinderService.findCredentialForUser.mockResolvedValue(null);
+
+				const save =
+					operation === 'create'
+						? service.create({
+								name: 'Test Resolver',
+								type: 'test.resolver',
+								config: configWithFallback,
+								user: mockUser,
+							})
+						: service.update('resolver-id-123', { config: configWithFallback, user: mockUser });
+
+				await expect(save).rejects.toThrow(BadRequestError);
+				await expect(save).rejects.toThrow('Fallback credential not found');
+				expect(mockRepository.save).not.toHaveBeenCalled();
+			},
+		);
+
+		it('should check the fallback credential after expressions resolve', async () => {
+			const mockUser = createMockUser();
+			mockExpressionService.resolve.mockResolvedValueOnce({
+				prefix: 'test-prefix',
+				fallbackCredentialId: 'resolved-cred',
+			});
+			mockCredentialsFinderService.findCredentialForUser.mockResolvedValue(
+				mock<CredentialsEntity>({ id: 'resolved-cred' }),
+			);
+
+			await service.update('resolver-id-123', {
+				config: { prefix: 'test-prefix', fallbackCredentialId: '={{ $vars.fallback }}' },
+				user: mockUser,
+			});
+
+			expect(mockCredentialsFinderService.findCredentialForUser).toHaveBeenCalledWith(
+				'resolved-cred',
+				mockUser,
+				['credential:read'],
+			);
+		});
+
+		it.each([
+			['is not set', { prefix: 'test-prefix' }],
+			['is blank', { prefix: 'test-prefix', fallbackCredentialId: '  ' }],
+		])('should not look up a fallback credential that %s', async (_label, config) => {
+			await service.create({
+				name: 'Test Resolver',
+				type: 'test.resolver',
+				config,
+				user: createMockUser(),
+			});
+
+			expect(mockCredentialsFinderService.findCredentialForUser).not.toHaveBeenCalled();
 		});
 	});
 
@@ -285,6 +428,59 @@ describe('DynamicCredentialResolverService', () => {
 				expect.stringContaining('Updated credential resolver'),
 			);
 			expect(result.name).toBe('Updated Name');
+			expect(mockDynamicCredentialService.invalidateResolverEntityCache).toHaveBeenCalledWith(
+				'resolver-id-123',
+			);
+		});
+
+		it('should set oidcSeedSource when explicitly provided', async () => {
+			const entity = createMockEntity({ oidcSeedSource: null });
+			const updatedEntity = createMockEntity({ oidcSeedSource: 'oidc' });
+			const mockUser = createMockUser();
+
+			mockRepository.findOneBy.mockResolvedValue(entity);
+			mockRepository.save.mockResolvedValue(updatedEntity);
+			mockCipher.decryptV2.mockResolvedValue(JSON.stringify({ prefix: 'test' }));
+
+			await service.update('resolver-id-123', {
+				oidcSeedSource: 'oidc',
+				user: mockUser,
+			});
+
+			expect(entity.oidcSeedSource).toBe('oidc');
+			expect(mockRepository.save).toHaveBeenCalledWith(entity);
+		});
+
+		it('should clear oidcSeedSource when explicitly set to null', async () => {
+			const entity = createMockEntity({ oidcSeedSource: 'oidc' });
+			const updatedEntity = createMockEntity({ oidcSeedSource: null });
+			const mockUser = createMockUser();
+
+			mockRepository.findOneBy.mockResolvedValue(entity);
+			mockRepository.save.mockResolvedValue(updatedEntity);
+			mockCipher.decryptV2.mockResolvedValue(JSON.stringify({ prefix: 'test' }));
+
+			await service.update('resolver-id-123', {
+				oidcSeedSource: null,
+				user: mockUser,
+			});
+
+			expect(entity.oidcSeedSource).toBeNull();
+			expect(mockRepository.save).toHaveBeenCalledWith(entity);
+		});
+
+		it('should leave oidcSeedSource untouched when undefined in update payload', async () => {
+			const entity = createMockEntity({ oidcSeedSource: 'oidc' });
+			const updatedEntity = createMockEntity({ oidcSeedSource: 'oidc', name: 'Renamed' });
+			const mockUser = createMockUser();
+
+			mockRepository.findOneBy.mockResolvedValue(entity);
+			mockRepository.save.mockResolvedValue(updatedEntity);
+			mockCipher.decryptV2.mockResolvedValue(JSON.stringify({ prefix: 'test' }));
+
+			await service.update('resolver-id-123', { name: 'Renamed', user: mockUser });
+
+			expect(entity.oidcSeedSource).toBe('oidc');
 		});
 
 		it('should update resolver config with encryption and validation', async () => {
@@ -353,6 +549,7 @@ describe('DynamicCredentialResolverService', () => {
 			).rejects.toThrow(DynamicCredentialResolverNotFoundError);
 
 			expect(mockRepository.save).not.toHaveBeenCalled();
+			expect(mockDynamicCredentialService.invalidateResolverEntityCache).not.toHaveBeenCalled();
 		});
 
 		it('should throw CredentialResolverValidationError when config validation fails on update', async () => {
@@ -581,6 +778,9 @@ describe('DynamicCredentialResolverService', () => {
 			expect(mockLogger.debug).toHaveBeenCalledWith(
 				expect.stringContaining('Deleted credential resolver'),
 			);
+			expect(mockDynamicCredentialService.invalidateResolverEntityCache).toHaveBeenCalledWith(
+				'resolver-id-123',
+			);
 		});
 
 		it('should clear workflow references before removing the resolver', async () => {
@@ -735,6 +935,7 @@ describe('DynamicCredentialResolverService', () => {
 
 			expect(mockWorkflowRepository.clearCredentialResolverId).not.toHaveBeenCalled();
 			expect(mockRepository.remove).not.toHaveBeenCalled();
+			expect(mockDynamicCredentialService.invalidateResolverEntityCache).not.toHaveBeenCalled();
 		});
 	});
 

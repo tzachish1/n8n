@@ -459,9 +459,10 @@ describe('Execution Lifecycle Hooks', () => {
 		});
 	};
 
-	const nodeEventsTests = () => {
+	const nodeEventsTests = (createHooks: (projectId?: string) => ExecutionLifecycleHooks) => {
 		describe('nodeExecuteBefore', () => {
 			it('should emit node-pre-execute event', async () => {
+				lifecycleHooks = createHooks('project-1');
 				await lifecycleHooks.runHook('nodeExecuteBefore', [nodeName, taskStartedData]);
 
 				expect(eventService.emit).toHaveBeenCalledWith('node-pre-execute', {
@@ -470,12 +471,15 @@ describe('Execution Lifecycle Hooks', () => {
 					nodeName,
 					nodeType,
 					nodeId,
+					mode: lifecycleHooks.mode,
+					projectId: 'project-1',
 				});
 			});
 		});
 
 		describe('nodeExecuteAfter', () => {
 			it('should emit node-post-execute event', async () => {
+				lifecycleHooks = createHooks('project-1');
 				await lifecycleHooks.runHook('nodeExecuteAfter', [nodeName, taskData, runExecutionData]);
 
 				expect(eventService.emit).toHaveBeenCalledWith('node-post-execute', {
@@ -484,6 +488,8 @@ describe('Execution Lifecycle Hooks', () => {
 					nodeName,
 					nodeType,
 					nodeId,
+					mode: lifecycleHooks.mode,
+					projectId: 'project-1',
 				});
 			});
 		});
@@ -756,9 +762,10 @@ describe('Execution Lifecycle Hooks', () => {
 		const createHooks = (
 			executionMode: WorkflowExecuteMode = 'manual',
 			suppressErrorWorkflow?: boolean,
+			projectId?: string,
 		) =>
 			getLifecycleHooksForRegularMain(
-				{ executionMode, workflowData, pushRef, retryOf, userId, suppressErrorWorkflow },
+				{ executionMode, workflowData, pushRef, retryOf, userId, suppressErrorWorkflow, projectId },
 				executionId,
 			);
 
@@ -784,7 +791,7 @@ describe('Execution Lifecycle Hooks', () => {
 		});
 
 		workflowEventTests(userId);
-		nodeEventsTests();
+		nodeEventsTests((projectId) => createHooks('manual', undefined, projectId));
 		externalHooksTests();
 		statisticsTests();
 
@@ -966,11 +973,67 @@ describe('Execution Lifecycle Hooks', () => {
 			expect(handlers.nodeExecuteBefore).toHaveLength(2);
 			expect(handlers.nodeExecuteAfter).toHaveLength(2);
 			expect(handlers.workflowExecuteBefore).toHaveLength(3);
-			expect(handlers.workflowExecuteAfter).toHaveLength(6);
+			expect(handlers.workflowExecuteAfter).toHaveLength(7);
 			expect(handlers.workflowExecuteResume).toHaveLength(1);
 			expect(handlers.nodeFetchedData).toHaveLength(1);
 			expect(handlers.sendResponse).toHaveLength(0);
 			expect(handlers.sendChunk).toHaveLength(0);
+		});
+
+		describe('manual user stamping', () => {
+			const runWith = (manualData?: IRun['data']['manualData']) => ({
+				...successfulRun,
+				data: createRunExecutionData({ resultData: { runData: {} }, manualData }),
+			});
+
+			it('records the triggering user on a manual run before it is saved', async () => {
+				const run = runWith();
+
+				await lifecycleHooks.runHook('workflowExecuteAfter', [run, {}]);
+
+				expect(run.data.manualData?.userId).toBe(userId);
+				expect(executionPersistence.saveExecutionOutcome).toHaveBeenCalledWith(
+					executionId,
+					expect.objectContaining({
+						data: expect.objectContaining({ manualData: expect.objectContaining({ userId }) }),
+					}),
+					expect.anything(),
+				);
+			});
+
+			it('keeps the other manualData fields', async () => {
+				const run = runWith({ dirtyNodeNames: [nodeName] });
+
+				await lifecycleHooks.runHook('workflowExecuteAfter', [run, {}]);
+
+				expect(run.data.manualData).toEqual({ dirtyNodeNames: [nodeName], userId });
+			});
+
+			it('keeps a user recorded when the run started', async () => {
+				const run = runWith({ userId: 'starting-user-id' });
+
+				await lifecycleHooks.runHook('workflowExecuteAfter', [run, {}]);
+
+				expect(run.data.manualData?.userId).toBe('starting-user-id');
+			});
+
+			it('does not record a user on non-manual runs', async () => {
+				lifecycleHooks = createHooks('trigger');
+				const run = runWith();
+
+				await lifecycleHooks.runHook('workflowExecuteAfter', [run, {}]);
+
+				expect(run.data.manualData).toBeUndefined();
+			});
+
+			it('does not register when the run has no user', () => {
+				const hooks = getLifecycleHooksForRegularMain(
+					{ executionMode: 'manual', workflowData, pushRef, retryOf },
+					executionId,
+				);
+
+				expect(hooks.handlers.workflowExecuteAfter).toHaveLength(6);
+			});
 		});
 
 		describe('nodeExecuteBefore', () => {
@@ -2297,9 +2360,10 @@ describe('Execution Lifecycle Hooks', () => {
 		const createHooks = (
 			executionMode: WorkflowExecuteMode = 'manual',
 			suppressErrorWorkflow?: boolean,
+			projectId?: string,
 		) =>
 			getLifecycleHooksForScalingWorker(
-				{ executionMode, workflowData, pushRef, retryOf, suppressErrorWorkflow },
+				{ executionMode, workflowData, pushRef, retryOf, suppressErrorWorkflow, projectId },
 				executionId,
 			);
 
@@ -2324,7 +2388,7 @@ describe('Execution Lifecycle Hooks', () => {
 			lifecycleHooks = createHooks();
 		});
 
-		nodeEventsTests();
+		nodeEventsTests((projectId) => createHooks('trigger', undefined, projectId));
 		externalHooksTests();
 		statisticsTests();
 
@@ -2721,7 +2785,16 @@ describe('Execution Lifecycle Hooks', () => {
 		});
 
 		workflowEventTests();
-		nodeEventsTests();
+		nodeEventsTests((projectId) =>
+			getLifecycleHooksForSubExecutions(
+				'integrated',
+				executionId,
+				workflowData,
+				undefined,
+				undefined,
+				projectId,
+			),
+		);
 		externalHooksTests();
 		statisticsTests();
 

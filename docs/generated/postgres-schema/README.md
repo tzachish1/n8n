@@ -75,7 +75,7 @@ Auto-generated from the PostgreSQL migrations in @n8n/db. Do not edit by hand.
 | [public.data_table_column](public.data_table_column.md) | 7 |  | BASE TABLE |
 | [public.deployment_key](public.deployment_key.md) | 7 |  | BASE TABLE |
 | [public.dynamic_credential_entry](public.dynamic_credential_entry.md) | 6 |  | BASE TABLE |
-| [public.dynamic_credential_resolver](public.dynamic_credential_resolver.md) | 6 |  | BASE TABLE |
+| [public.dynamic_credential_resolver](public.dynamic_credential_resolver.md) | 7 |  | BASE TABLE |
 | [public.dynamic_credential_user_entry](public.dynamic_credential_user_entry.md) | 6 |  | BASE TABLE |
 | [public.evaluation_collection](public.evaluation_collection.md) | 9 |  | BASE TABLE |
 | [public.evaluation_config](public.evaluation_config.md) | 12 |  | BASE TABLE |
@@ -1264,6 +1264,7 @@ erDiagram
   timestamp_3__with_time_zone createdAt
   varchar_16_ id
   varchar_128_ name
+  varchar_64_ oidcSeedSource
   varchar_128_ type
   timestamp_3__with_time_zone updatedAt
 }

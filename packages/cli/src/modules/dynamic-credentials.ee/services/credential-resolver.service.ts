@@ -1,4 +1,5 @@
 import { Logger } from '@n8n/backend-common';
+import { CredentialsFinderService } from '@n8n/backend-services';
 import { User, WorkflowRepository } from '@n8n/db';
 import {
 	CredentialResolverConfiguration,
@@ -10,13 +11,14 @@ import { hasGlobalScope } from '@n8n/permissions';
 import { Not } from '@n8n/typeorm';
 import { Cipher } from 'n8n-core';
 import { jsonParse } from 'n8n-workflow';
-import { UnexpectedError } from '@n8n/errors';
+import { BadRequestError, UnexpectedError } from '@n8n/errors';
 
 import { ActiveWorkflowManager } from '@/active-workflow-manager';
 
 import { collectSecretFieldNames, restoreSecretConfig } from '../config-redaction';
 import { SYSTEM_RESOLVER_ID, SYSTEM_RESOLVER_TYPE } from '../constants';
 import { DynamicCredentialResolverRegistry } from './credential-resolver-registry.service';
+import { DynamicCredentialService } from './dynamic-credential.service';
 import { ResolverConfigExpressionService } from './resolver-config-expression.service';
 import { DynamicCredentialResolver } from '../database/entities/credential-resolver';
 import { DynamicCredentialResolverRepository } from '../database/repositories/credential-resolver.repository';
@@ -27,6 +29,7 @@ export interface CreateResolverParams {
 	name: string;
 	type: string;
 	config: CredentialResolverConfiguration;
+	oidcSeedSource?: string | null;
 	user: User;
 }
 
@@ -35,6 +38,8 @@ export interface UpdateResolverParams {
 	type?: string;
 	config?: CredentialResolverConfiguration;
 	clearCredentials?: boolean;
+	/** `undefined` leaves the stored value untouched; `null` clears it. */
+	oidcSeedSource?: string | null;
 	user: User;
 }
 
@@ -55,6 +60,8 @@ export class DynamicCredentialResolverService {
 		private readonly expressionService: ResolverConfigExpressionService,
 		private readonly workflowRepository: WorkflowRepository,
 		private readonly activeWorkflowManager: ActiveWorkflowManager,
+		private readonly dynamicCredentialService: DynamicCredentialService,
+		private readonly credentialsFinderService: CredentialsFinderService,
 	) {
 		this.logger = this.logger.scoped('dynamic-credentials');
 	}
@@ -68,7 +75,12 @@ export class DynamicCredentialResolverService {
 			throw new SystemResolverModificationError('create');
 		}
 		const canUseExternalSecrets = hasGlobalScope(params.user, 'externalSecret:list');
-		await this.validateConfig(params.type, params.config, canUseExternalSecrets);
+		const resolvedConfig = await this.validateConfig(
+			params.type,
+			params.config,
+			canUseExternalSecrets,
+		);
+		await this.assertFallbackCredentialReadable(resolvedConfig, params.user);
 
 		const encryptedConfig = await this.encryptConfig(params.config);
 
@@ -76,6 +88,7 @@ export class DynamicCredentialResolverService {
 			name: params.name,
 			type: params.type,
 			config: encryptedConfig,
+			oidcSeedSource: params.oidcSeedSource ?? null,
 		});
 
 		const saved = await this.repository.save(resolver);
@@ -158,12 +171,21 @@ export class DynamicCredentialResolverService {
 
 		if (params.config !== undefined) {
 			const config = await this.restoreRedactedSecrets(existing, params.config);
-			await this.validateConfig(existing.type, config, canUseExternalSecrets);
+			const resolvedConfig = await this.validateConfig(
+				existing.type,
+				config,
+				canUseExternalSecrets,
+			);
+			await this.assertFallbackCredentialReadable(resolvedConfig, params.user);
 			existing.config = await this.encryptConfig(config);
 		}
 
 		if (params.name !== undefined) {
 			existing.name = params.name;
+		}
+
+		if (params.oidcSeedSource !== undefined) {
+			existing.oidcSeedSource = params.oidcSeedSource;
 		}
 
 		if (params.clearCredentials === true) {
@@ -183,6 +205,7 @@ export class DynamicCredentialResolverService {
 		}
 
 		const saved = await this.repository.save(existing);
+		this.dynamicCredentialService.invalidateResolverEntityCache(saved.id);
 		this.logger.debug(`Updated credential resolver "${saved.name}" (${saved.id})`);
 
 		return await this.withDecryptedConfig(saved);
@@ -224,6 +247,7 @@ export class DynamicCredentialResolverService {
 			await this.workflowRepository.clearCredentialResolverId(id, trx);
 			await trx.remove(existing);
 		});
+		this.dynamicCredentialService.invalidateResolverEntityCache(id);
 
 		this.logger.debug(`Deleted credential resolver "${existing.name}" (${id})`);
 
@@ -259,15 +283,40 @@ export class DynamicCredentialResolverService {
 	}
 
 	/**
+	 * A resolver serves its fallback credential to callers who cannot read it. So only a
+	 * user who can read the fallback credential can set it on a resolver.
+	 * @throws {BadRequestError} When the user cannot read the fallback credential
+	 */
+	private async assertFallbackCredentialReadable(
+		resolvedConfig: CredentialResolverConfiguration,
+		user: User,
+	): Promise<void> {
+		const { fallbackCredentialId } = resolvedConfig;
+		if (typeof fallbackCredentialId !== 'string') return;
+		const credentialId = fallbackCredentialId.trim();
+		if (!credentialId) return;
+
+		const credential = await this.credentialsFinderService.findCredentialForUser(
+			credentialId,
+			user,
+			['credential:read'],
+		);
+		if (!credential) {
+			throw new BadRequestError('Fallback credential not found');
+		}
+	}
+
+	/**
 	 * Validates the config against the resolver type's schema.
 	 * Resolves expressions
+	 * @returns The config with its expressions resolved
 	 * @throws {CredentialResolverValidationError} When the resolver type is unknown or config is invalid
 	 */
 	private async validateConfig(
 		type: string,
 		config: CredentialResolverConfiguration,
 		canUseExternalSecrets: boolean = false,
-	): Promise<void> {
+	): Promise<CredentialResolverConfiguration> {
 		const resolverImplementation = this.registry.getResolverByTypename(type);
 		if (!resolverImplementation) {
 			throw new CredentialResolverValidationError(`Unknown resolver type: ${type}`);
@@ -286,6 +335,7 @@ export class DynamicCredentialResolverService {
 
 		// Validate the resolved config against the resolver's schema
 		await resolverImplementation.validateOptions(resolvedConfig);
+		return resolvedConfig;
 	}
 
 	/**

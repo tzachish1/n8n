@@ -96,6 +96,49 @@ describe('CredentialsRepository', () => {
 		});
 	});
 
+	describe('resolvable credential lookups', () => {
+		const fields = ['id', 'name', 'type', 'data', 'isResolvable', 'resolverId'];
+
+		it('finds resolvable credentials bound to the given resolvers', async () => {
+			const credentials = [mock<CredentialsEntity>({ id: 'cred-1', resolverId: 'resolver-1' })];
+			entityManager.find.mockResolvedValueOnce(credentials);
+
+			const result = await credentialsRepository.findResolvableByResolverIds(['resolver-1']);
+
+			expect(result).toEqual(credentials);
+			expect(entityManager.find).toHaveBeenCalledWith(CredentialsEntity, {
+				where: {
+					isResolvable: true,
+					resolverId: In(['resolver-1']),
+					pendingAuthorizationExpiresAt: IsNull(),
+				},
+				select: fields,
+			});
+		});
+
+		it('finds the resolvable credentials among the given ids', async () => {
+			entityManager.find.mockResolvedValueOnce([]);
+
+			await credentialsRepository.findResolvableByIds(['cred-1', 'cred-2']);
+
+			expect(entityManager.find).toHaveBeenCalledWith(CredentialsEntity, {
+				where: {
+					isResolvable: true,
+					id: In(['cred-1', 'cred-2']),
+					pendingAuthorizationExpiresAt: IsNull(),
+				},
+				select: fields,
+			});
+		});
+
+		it('does not query for empty lists', async () => {
+			await expect(credentialsRepository.findResolvableByResolverIds([])).resolves.toEqual([]);
+			await expect(credentialsRepository.findResolvableByIds([])).resolves.toEqual([]);
+
+			expect(entityManager.find).not.toHaveBeenCalled();
+		});
+	});
+
 	describe('findExistingIds', () => {
 		it('returns only the ids that still have a row', async () => {
 			entityManager.find.mockResolvedValueOnce([mock<CredentialsEntity>({ id: 'cred-1' })]);

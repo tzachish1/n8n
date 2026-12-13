@@ -12,6 +12,35 @@ interface AzureResourceCredential {
 	endpointType?: 'classic' | 'foundry';
 	foundryEndpoint?: string;
 	project?: string;
+	useApim?: boolean;
+	approvedModels?: string;
+}
+
+/**
+ * A credential with Approved Models answers from that list, so Classic and API Management
+ * credentials get a dropdown with no deployments API to call. Commas and newlines both separate.
+ */
+function listApprovedModels(
+	credential: AzureResourceCredential,
+	filter?: string,
+): INodeListSearchResult | undefined {
+	const models = [
+		...new Set(
+			(credential.approvedModels ?? '')
+				.split(/[,\n]/)
+				.map((model) => model.trim())
+				.filter(Boolean),
+		),
+	];
+	if (models.length === 0) return undefined;
+
+	const term = filter?.toLowerCase();
+	return {
+		results: models
+			.filter((model) => !term || model.toLowerCase().includes(term))
+			.sort((a, b) => a.localeCompare(b))
+			.map((model) => ({ name: model, value: model })),
+	};
 }
 
 /**
@@ -28,7 +57,15 @@ function resolveFoundryBaseURL(node: INode, foundryEndpoint?: string): string {
 function classicCredentialError(node: INode): NodeOperationError {
 	return new NodeOperationError(
 		node,
-		"Only a Microsoft Foundry credential can list deployments. Select By ID and enter the deployment name, or set the credential's Endpoint Type to Microsoft Foundry.",
+		"Only a Microsoft Foundry credential can list deployments. Select By ID and enter the deployment name, set the credential's Endpoint Type to Microsoft Foundry, or add the deployments to the credential's Approved Models.",
+	);
+}
+
+// The deployments API is on the resource itself, which a gateway credential does not address.
+function apimCredentialError(node: INode): NodeOperationError {
+	return new NodeOperationError(
+		node,
+		"Deployments cannot be listed through API Management. Add them to the credential's Approved Models, or select By ID and enter the deployment name.",
 	);
 }
 
@@ -60,6 +97,9 @@ export async function searchModels(
 		const credential = await this.getCredentials<AzureResourceCredential & { apiKey: string }>(
 			'azureOpenAiApi',
 		);
+		const approved = listApprovedModels(credential, filter);
+		if (approved) return approved;
+		if (credential.useApim) throw apimCredentialError(this.getNode());
 		if (credential.endpointType !== 'foundry') {
 			throw classicCredentialError(this.getNode());
 		}
@@ -71,6 +111,10 @@ export async function searchModels(
 		const credential = await this.getCredentials<AzureEntraCognitiveServicesOAuth2ApiCredential>(
 			'azureEntraCognitiveServicesOAuth2Api',
 		);
+		// Checked before any token request, so a listed credential never calls Entra here.
+		const approved = listApprovedModels(credential, filter);
+		if (approved) return approved;
+		if (credential.useApim) throw apimCredentialError(this.getNode());
 		if (credential.endpointType !== 'foundry') {
 			throw classicCredentialError(this.getNode());
 		}

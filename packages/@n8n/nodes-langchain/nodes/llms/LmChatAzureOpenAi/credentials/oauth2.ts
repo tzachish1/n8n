@@ -1,6 +1,7 @@
 import { getBearerTokenProvider } from '@azure/identity';
 import { NodeOperationError, type ISupplyDataFunctions } from 'n8n-workflow';
 
+import { getApimRouting } from './apim';
 import { N8nOAuth2TokenCredential } from './N8nOAuth2TokenCredential';
 import { requireFoundryEndpoint } from './requireFoundryEndpoint';
 import { normalizeEndpoint } from '../../../../utils/normalizeEndpoint';
@@ -37,6 +38,16 @@ export async function setupOAuth2Authentication(
 		);
 
 		this.logger.debug('Successfully created Azure AD Token Provider.');
+
+		if (deploymentDetails.apim) {
+			this.logger.debug(`APIM endpoint configured: ${deploymentDetails.apim.basePath}`);
+			return {
+				azureADTokenProvider,
+				azureOpenAIApiVersion: deploymentDetails.apiVersion,
+				...getApimRouting(deploymentDetails.apim, deploymentDetails.endpointType),
+				apim: deploymentDetails.apim,
+			};
+		}
 
 		return {
 			azureADTokenProvider,

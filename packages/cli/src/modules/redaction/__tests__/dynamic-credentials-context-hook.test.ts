@@ -42,10 +42,10 @@ describe('DynamicCredentialsContextHook', () => {
 			credentials,
 		}) as INode;
 
-	const carrier = (): ICredentialContext => ({
+	const carrier = (source = 'manual-execution'): ICredentialContext => ({
 		version: 1,
 		identity: 'token',
-		metadata: { source: 'manual-execution' },
+		metadata: { source },
 	});
 
 	beforeEach(() => {
@@ -132,7 +132,11 @@ describe('DynamicCredentialsContextHook', () => {
 
 			expect(executingUserIdentifierProxy.identify).toHaveBeenCalledWith(context);
 			expect(result).toEqual({
-				contextUpdate: { usesDynamicCredentials: true, executedByUserId: 'user-42' },
+				contextUpdate: {
+					usesDynamicCredentials: true,
+					executedByUserId: 'user-42',
+					identityIsTriggeringUser: true,
+				},
 			});
 		});
 
@@ -145,8 +149,27 @@ describe('DynamicCredentialsContextHook', () => {
 
 			const result = await hook.execute(options);
 
-			expect(result).toEqual({ contextUpdate: { usesDynamicCredentials: true } });
+			expect(result).toEqual({
+				contextUpdate: { usesDynamicCredentials: true, identityIsTriggeringUser: true },
+			});
 		});
+
+		it.each(['http-header', 'slack-signature', 'seed'])(
+			'does not mark the %s identity as the user who started the run',
+			async (source) => {
+				executingUserIdentifierProxy.identify.mockResolvedValue('user-42');
+				const options = buildOptions(
+					{ A: node({ httpBasicAuth: { id: 'cred-1', name: 'c1' } }) },
+					carrier(source),
+				);
+
+				const result = await hook.execute(options);
+
+				expect(result).toEqual({
+					contextUpdate: { usesDynamicCredentials: true, executedByUserId: 'user-42' },
+				});
+			},
+		);
 
 		it('does not call the identifier when the workflow uses no private credential', async () => {
 			credentialsRepository.hasResolvableCredential.mockResolvedValue(false);
